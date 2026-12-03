@@ -38,6 +38,18 @@ type GCPProvider struct {
 	Project string
 	// Region is the GCP region (e.g. "southamerica-east1"). Required.
 	Region string
+	// DNSZone is the name of a PRE-EXISTING Cloud DNS managed zone (in the GCP
+	// project) the stack may write records into (e.g. "bestlocalai-deals"), the
+	// GCP equivalent of the AWS HostedZoneId path. The zone belongs to the
+	// user: the stack never creates a zone and never touches nameservers. When
+	// it is set and the stage declares a CustomDomain, the deploy writes (and
+	// on delete destroys) the record set that serves the domain: the load
+	// balancer's reserved IP on the CDN profile, or the Cloud Run apex A/AAAA
+	// records or the ghs.googlehosted.com CNAME on the basic profile (apex vs
+	// subdomain is told against the zone's real dns_name). Leave it empty when
+	// DNS lives outside Cloud DNS: the stack then writes no records at all and
+	// the stage outputs tell what to point where.
+	DNSZone string
 	// Serving selects the serving profile (GCPCloudRunBasic, the zero value, or
 	// GCPCDNWithLoadBalancer). It decides whether a load balancer, a private
 	// GCS asset bucket and edge caching exist at all, and carries the fixed
@@ -70,10 +82,13 @@ type GCPProvider struct {
 // time instead of being committed in plain text. Use gothic.Env("literal") for
 // a plain value.
 //
-// GCP has no HostedZoneId / CertificateArn / WafArn equivalents to wire here:
-// a Cloud Run domain mapping provisions the Google-managed TLS certificate
-// automatically (after the domain is verified with gcloud), and Cloud Armor
-// security policies are attached via user infra/ files.
+// GCP has no CertificateArn / WafArn equivalents to wire here: a Cloud Run
+// domain mapping provisions the Google-managed TLS certificate automatically
+// (after the domain is verified with gcloud), and Cloud Armor security
+// policies are attached via user infra/ files. The DNS side IS wired:
+// GCPProvider.DNSZone names a pre-existing Cloud DNS zone the stack writes
+// the domain's records into; without it the stage outputs carry the records
+// to create by hand.
 type GCPStage struct {
 	CustomDomain EnvValue
 	ENV          map[string]EnvValue
