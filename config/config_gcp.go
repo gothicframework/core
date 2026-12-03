@@ -43,6 +43,17 @@ type GCPProvider struct {
 	// GCS asset bucket and edge caching exist at all, and carries the fixed
 	// costs of its profile.
 	Serving GCPServing
+	// ServerMemory is the container's memory limit in MiB. The zero value is
+	// the platform minimum (512 MiB): the deploy writes the limit explicitly
+	// either way, so the stack never inherits a silent platform default.
+	ServerMemory int
+	// ServerCPUs is the container's vCPU limit. The zero value is the platform
+	// minimum (1 vCPU), written explicitly like the memory limit. Cloud Run
+	// ties bigger CPU tiers to bigger memory tiers, so raise both together.
+	ServerCPUs int
+	// ServerTimeout is the per-request timeout in seconds. The zero value is
+	// the platform minimum default (60 s), written explicitly.
+	ServerTimeout int
 	// Stages holds the per-stage configuration, keyed by stage name.
 	Stages map[string]GCPStage
 	// CDN tunes how Google Cloud CDN / load-balancer caching behaves for the
