@@ -1,8 +1,35 @@
 package config
 
+// GCPServing selects a serving profile for the GCP stack: how the site and its
+// static assets are served, and which fixed costs the profile carries. Only
+// GCP services are ever provisioned: the stack is built by OpenTofu against
+// the target cloud, and no third-party cache or storage is wired in.
+type GCPServing int
+
+const (
+	// GCPCloudRunBasic (default): the basic profile. The Cloud Run container
+	// serves ./public itself; there is no GCS bucket, no load balancer and no
+	// fixed monthly cost. The cache is per-instance memory (gothic.IN_MEMORY):
+	// every instance the platform scales up starts with an empty cache and
+	// re-renders on its own, and a deploy replaces all instances at once. With
+	// or without a CustomDomain per stage (a stage without one serves at its
+	// run.app URL). Choose GCPCDNWithLoadBalancer for production-grade caching.
+	GCPCloudRunBasic GCPServing = iota
+	// GCPCDNWithLoadBalancer (the professional mode): an external Application
+	// Load Balancer fronts the Cloud Run service with Google Cloud CDN (edge
+	// caching) and real cache invalidation at the end of every deploy. Assets
+	// live in a private GCS bucket the app itself streams on /public/* (a
+	// least-privilege credential is created by OpenTofu; the bucket is never
+	// public). REQUIRES CustomDomain on EVERY stage (the managed certificate
+	// needs a domain). Fixed cost: about US$ 18.25/month for the forwarding
+	// rule plus US$ 0.008 per GiB of cache-fill processing.
+	GCPCDNWithLoadBalancer
+)
+
 // GCPProvider holds the Google Cloud Platform deploy settings and per-stage
 // configuration. GCP uses ADC (Application Default Credentials) + gcloud CLI for
-// auth — no profile field. Project is the GCP project ID every resource belongs
+// auth: ADC (Application Default Credentials) + gcloud CLI, no profile field.
+// Project is the GCP project ID every resource belongs
 // to; Region is a required GCP region.
 type GCPProvider struct {
 	// Project is the GCP project ID the stack deploys into (e.g. "my-app-prod").
@@ -11,6 +38,11 @@ type GCPProvider struct {
 	Project string
 	// Region is the GCP region (e.g. "southamerica-east1"). Required.
 	Region string
+	// Serving selects the serving profile (GCPCloudRunBasic, the zero value, or
+	// GCPCDNWithLoadBalancer). It decides whether a load balancer, a private
+	// GCS asset bucket and edge caching exist at all, and carries the fixed
+	// costs of its profile.
+	Serving GCPServing
 	// Stages holds the per-stage configuration, keyed by stage name.
 	Stages map[string]GCPStage
 	// CDN tunes how Google Cloud CDN / load-balancer caching behaves for the
