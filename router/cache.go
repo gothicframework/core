@@ -2,6 +2,7 @@ package helpers
 
 import (
 	"log"
+	"os"
 	"sync"
 	"time"
 
@@ -108,7 +109,7 @@ func buildCacheStore(cacheType CacheType, cacheConfig *CacheConfig) CacheStore {
 	case IN_MEMORY:
 		return NewInMemoryCacheStore(cacheConfig)
 	case REDIS:
-		store, err := NewRedisCacheStore(cacheConfig)
+		store, err := NewRedisCacheStore(redisConfigWithURL(cacheConfig))
 		if err != nil {
 			log.Printf("gothic: failed to initialize Redis cache, falling back to in-memory: %v", err)
 			return NewInMemoryCacheStore(cacheConfig)
@@ -126,4 +127,21 @@ func buildCacheStore(cacheType CacheType, cacheConfig *CacheConfig) CacheStore {
 		// CACHE_CONTROL_HEADERS handlers set Cache-Control headers and skip the store.
 		return NewInMemoryCacheStore(cacheConfig)
 	}
+}
+
+// redisConfigWithURL resolves the CacheConfig the REDIS store connects with.
+// GOTHIC_REDIS_URL overrides CacheConfig.RedisURL: a deploy-provisioned Redis
+// (gothic.GCPRedisOnCloudRun) has its URL only at deploy time, and the engine
+// injects it into the container env, so the app's config carries no URL.
+func redisConfigWithURL(cacheConfig *CacheConfig) *CacheConfig {
+	url := os.Getenv("GOTHIC_REDIS_URL")
+	if url == "" {
+		return cacheConfig
+	}
+	cfg := CacheConfig{}
+	if cacheConfig != nil {
+		cfg = *cacheConfig
+	}
+	cfg.RedisURL = url
+	return &cfg
 }
