@@ -39,25 +39,39 @@ type OptimizeImagesConfig struct {
 	Quality int
 }
 
-// Provider selects which cloud the stack deploys to. v3 ships AWS only; GCP and
-// Azure are reserved for later without changing the config shape.
+// Provider selects a cloud a deploy can talk to. AWS and GCP exist; the enum
+// grows append-only (reordering breaks generated code).
 type Provider int
 
 const (
-	// AWS is the zero value, so a DeployConfig that omits Provider deploys to AWS.
+	// AWS is the zero value, so a DeployConfig that omits Target deploys to AWS.
 	AWS Provider = iota
 	// GCP is Google Cloud Platform: Cloud Run, Artifact Registry and GCS.
 	GCP Provider = iota
+	// Binary is the self-hosting target: the deploy builds the server binary
+	// and prints the hosting instructions (no cloud is touched). Every cache
+	// strategy is allowed here, it is your own server: REDIS points at your
+	// own instance through CacheConfig.RedisURL, and ServeStaticFiles decides
+	// whether the public files ride inside the binary (EMBEDDED) or travel as
+	// the ./public folder next to it (DISK).
+	Binary Provider = iota
 )
 
-// DeployConfig selects a deploy provider and holds the per-provider settings.
-// The AWS-specific settings (memory, timeout, region, profile, stages) now live
-// under Providers.AWS so additional providers can be added under Providers later
-// without reshaping the top-level Deploy block.
+// DeployConfig selects the active deploy cloud (the Target) and holds the
+// per-provider settings. All cloud-specific settings live under Providers, so
+// additional clouds can be added under Providers without reshaping the
+// top-level Deploy block.
 type DeployConfig struct {
-	// Provider chooses which cloud to deploy to. Defaults to AWS.
-	Provider Provider
-	// Providers holds the per-provider deploy settings.
+	// Target chooses which cloud the deploy talks to: the ACTIVE cloud of this
+	// stack (gothic.GCP, gothic.AWS). Defaults to AWS. The Target's own block
+	// must be declared under Providers; pointing Target at a cloud with no
+	// declared block fails the config load with an error naming both fields.
+	// Declare more than one cloud under Providers and switch Target between
+	// them to deploy the same app to different clouds.
+	Target Provider
+	// Providers holds the declared cloud menus: the deploy settings of every
+	// cloud this project knows how to deploy to. Only the block the Target
+	// names is read and validated by a deploy.
 	Providers Providers
 }
 
