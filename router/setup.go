@@ -88,7 +88,9 @@ func Setup(router chi.Router, config AppConfig, registerRoutes func(chi.Router))
 	// Static /public/* serving. Dev ALWAYS serves fresh from disk (embed is a
 	// build-time snapshot; hot reload and `gothic wasm` output must be live).
 	// In non-dev: EMBEDDED serves from the baked-in embed.FS (single self-contained
-	// binary), DISK serves from the sidecar ./public folder, and CDN
+	// binary), DISK serves from the sidecar ./public folder, the GCP CDN
+	// profile streams /public/* from the private bucket the deploy created
+	// (GOTHIC_ASSETS_BUCKET, injected by the deploy), and plain CDN mode
 	// registers no handler (CloudFront/S3 serves the assets).
 	switch {
 	case isDev:
@@ -102,6 +104,10 @@ func Setup(router chi.Router, config AppConfig, registerRoutes func(chi.Router))
 		slog.Info("application serving local public folder")
 		fileServer := http.StripPrefix("/public/", http.FileServer(http.Dir("./public/")))
 		router.Handle("/public/*", immutableCacheMiddleware(wasmAwareFileServer(fileServer)))
+	case config.ServeStaticFiles == CDN && os.Getenv("GOTHIC_ASSETS_BUCKET") != "":
+		bucket := os.Getenv("GOTHIC_ASSETS_BUCKET")
+		slog.Info("application streaming public folder from the private assets bucket", "bucket", bucket)
+		router.Handle("/public/*", gcsAssetsHandler(bucket))
 	}
 
 	router.Group(registerRoutes)
