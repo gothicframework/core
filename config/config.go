@@ -43,6 +43,16 @@ type OptimizeImagesConfig struct {
 // grows append-only (reordering breaks generated code).
 type Provider int
 
+// AssetsVersionEnv is the container variable the deploy injects with a value
+// unique to the build (the GCP deploy stamps it on every deploy). When it is
+// set, the layout and the page-wasm bootstrap append ?v=<value> to /public/*
+// asset URLs — the browser treats a changed tag as a new resource, so a
+// redeploy shows on a plain reload — and the router serves page HTML with a
+// browser-revalidating Cache-Control (the fresh HTML is what carries the new
+// stamped URLs). Targets that never inject it keep their legacy URLs and
+// cache headers unchanged.
+const AssetsVersionEnv = "GOTHIC_ASSETS_VERSION"
+
 const (
 	// AWS is the zero value, so a DeployConfig that omits Target deploys to AWS.
 	AWS Provider = iota
