@@ -216,6 +216,7 @@ const JS = `// gothic-core.js — shared idempotent Gothic WASM runtime.
             if(inst){
                 if(typeof inst.__halt==='function'){try{inst.__halt();}catch(e){}}
                 else if(inst.instance&&inst.instance.exports&&typeof inst.instance.exports.__gothic_halt==='function'){try{inst.instance.exports.__gothic_halt();}catch(e){}}
+                if(inst.go&&typeof inst.go.releaseBridge==='function'){try{inst.go.releaseBridge();}catch(e){}}
             }
             if(window.__gothicInstances)delete window.__gothicInstances[id];
             delete window.__gothicTearingDown[id];
@@ -271,6 +272,7 @@ const JS = `// gothic-core.js — shared idempotent Gothic WASM runtime.
                 delete mux.scopes[tid];
                 if(Object.keys(mux.scopes).length===0){
                     if(saved&&typeof saved.__halt==='function'){try{saved.__halt();}catch(e){}}
+                    if(saved&&saved.go&&typeof saved.go.releaseBridge==='function'){try{saved.go.releaseBridge();}catch(e){}}
                     delete window.__gothicMux[mwn];
                 }else if(had){
                     window.__gothicInstances[keyInst]=saved;
