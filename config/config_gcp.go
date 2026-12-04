@@ -76,11 +76,16 @@ type GCPProvider struct {
 
 // GCPStage mirrors AWSProvider.Stage for GCP: custom domain and ENV values.
 //
-// CustomDomain is a source-aware EnvValue (built with gothic.Env /
-// gothic.SSMParam / gothic.SecretsManager) exactly like ENV entries, so the
-// domain can be pulled from SSM Parameter Store or Secrets Manager at deploy
-// time instead of being committed in plain text. Use gothic.Env("literal") for
-// a plain value.
+// CustomDomain and every ENV entry are EnvValues. An ENV entry accepts a raw
+// gothic.Env("literal") value or gothic.SecretsManager("secret-name"), which
+// names a GCP Secret Manager secret in the deploy project: Cloud Run reads the
+// latest version at runtime through a secret reference, so the value never
+// enters gothic.config.go or the OpenTofu state, and the deploy grants the
+// runtime service account roles/secretmanager.secretAccessor on the secret.
+// Pass the secret name only; a path, a version and .Get are AWS forms and fail
+// loudly. gothic.SSMParam is AWS-only and also fails loudly. CustomDomain
+// accepts a raw gothic.Env("domain") value only: the Cloud Run domain mapping
+// has no secret reference.
 //
 // GCP has no CertificateArn / WafArn equivalents to wire here: a Cloud Run
 // domain mapping provisions the Google-managed TLS certificate automatically

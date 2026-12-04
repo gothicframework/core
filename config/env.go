@@ -7,11 +7,14 @@ package config
 type EnvSource int
 
 const (
-	// RawEnv is a plain string value baked into the Lambda environment.
+	// RawEnv is a plain string value baked into the deployed container environment.
 	RawEnv EnvSource = iota
 	// SSMParamEnv is an AWS SSM Parameter Store path resolved at deploy time.
+	// GCP has no SSM equivalent and rejects this source.
 	SSMParamEnv
-	// SecretsManagerEnv is an AWS Secrets Manager path/ARN resolved at deploy time.
+	// SecretsManagerEnv names a secret in the cloud's secret manager: an AWS
+	// Secrets Manager path/ARN, or a GCP Secret Manager secret ID (name only,
+	// latest version).
 	SecretsManagerEnv
 )
 
@@ -32,14 +35,21 @@ func Env(v string) EnvValue { return EnvValue{Source: RawEnv, Value: v} }
 // SSMParam declares an environment value sourced from an SSM Parameter Store path.
 func SSMParam(path string) EnvValue { return EnvValue{Source: SSMParamEnv, Value: path} }
 
-// SecretsManager declares an environment value sourced from a Secrets Manager path/ARN.
+// SecretsManager declares an environment value sourced from the cloud's secret
+// manager. On AWS the value is a Secrets Manager path/ARN, resolved by an
+// OpenTofu data source at deploy time. On GCP the value is a Secret Manager
+// secret ID (the bare name in the deploy project): Cloud Run injects the latest
+// version at runtime through a secret reference, so the secret value never
+// enters gothic.config.go or the OpenTofu state.
 func SecretsManager(path string) EnvValue { return EnvValue{Source: SecretsManagerEnv, Value: path} }
 
-// Get selects a single field from a JSON-encoded secret or parameter. AWS Secrets
-// Manager secrets are commonly stored as a JSON object (e.g. {"secret-key":"..."});
-// gothic.SecretsManager("/myapp/dev/api-key").Get("secret-key") pulls just that key
-// at deploy time via Terraform's jsondecode, so the env var receives the value
-// rather than the whole JSON blob. It also works on JSON-valued SSMParam entries.
+// Get selects a single field from a JSON-encoded secret or parameter. AWS
+// Secrets Manager secrets are commonly stored as a JSON object (e.g.
+// {"secret-key":"..."}); gothic.SecretsManager("/myapp/dev/api-key").Get("secret-key")
+// pulls just that key at deploy time via Terraform's jsondecode, so the env var
+// receives the value rather than the whole JSON blob. It also works on
+// JSON-valued SSMParam entries. GCP rejects .Get: Cloud Run injects the whole
+// secret value, so the app decodes the field itself.
 func (v EnvValue) Get(jsonKey string) EnvValue {
 	v.JSONKey = jsonKey
 	return v
