@@ -110,5 +110,13 @@ func Setup(router chi.Router, config AppConfig, registerRoutes func(chi.Router))
 		router.Handle("/public/*", gcsAssetsHandler(bucket))
 	}
 
+	// The deploy stamps /public/* asset URLs when it injects the build
+	// version: pages must then revalidate in the browser so the fresh HTML
+	// carries the new stamped URLs (a redeploy shows on a plain reload).
+	// Targets without the stamp keep the default year-long browser TTL.
+	if assetsVersion() != "" {
+		applyAssetsStamping()
+	}
+
 	router.Group(registerRoutes)
 }

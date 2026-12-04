@@ -202,13 +202,22 @@ func (config *RouteConfig[T]) dynamicHandler(component func(T) templ.Component) 
 	}
 }
 
+// pageCacheControl is the Cache-Control served on static page HTML. The
+// default pins a year in the browser: the deploy's edge invalidation handles
+// shared caches, and pages are the app's most stable payload. Serving
+// profiles whose assets stream from an edge the deploy invalidates (the GCP
+// CDN profile) override it at startup: there the page HTML is not
+// fingerprinted, so a redeploy must show on a plain reload, and the override
+// keeps the edge caching while the browser revalidates.
+var pageCacheControl = "max-age=31536000"
+
 func (config *RouteConfig[T]) staticHandler(httpPath string, component func(T) templ.Component, store CacheStore, cacheType CacheType) http.HandlerFunc {
 	stageName := configTypeName(config.Type)
 	return func(w http.ResponseWriter, r *http.Request) {
 		traced := TraceHook != nil
 		// CACHE_CONTROL_HEADERS mode: set headers, run middleware, render directly (no store caching)
 		if cacheType == CACHE_CONTROL_HEADERS {
-			w.Header().Set("Cache-Control", "max-age=31536000")
+			w.Header().Set("Cache-Control", pageCacheControl)
 			var start time.Time
 			if traced {
 				start = time.Now()

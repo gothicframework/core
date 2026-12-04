@@ -144,6 +144,21 @@ func TestInjectWasmBootstrap_FullPage_Gzip(t *testing.T) {
 	}
 }
 
+// TestInjectWasmBootstrap_StampsVersion pins the stamped build version on the
+// wasm fetch URL: a new build changes the URL, so the browser fetches the
+// fresh binary instead of pinning its cached copy. Unsanitary characters are
+// stripped (the suffix lands inside an inline script string).
+func TestInjectWasmBootstrap_StampsVersion(t *testing.T) {
+	in := []byte(`<html><body data-gothic-wasm="counter">x</body></html>`)
+
+	t.Setenv("GOTHIC_ASSETS_VERSION", "1733241600;alert(1)")
+	out := injectWasmBootstrap(in, "counter", BROTLI, GothicTinyGo, false)
+
+	if !bytes.Contains(out, []byte(`'/public/wasm/'+wn+'.wasm.br?v=1733241600alert1'`)) {
+		t.Errorf("expected the sanitized version stamp on the wasm fetch URL: %s", out)
+	}
+}
+
 func TestInjectWasmBootstrap_FullPage_Brotli(t *testing.T) {
 	in := []byte(`<html><body>x</body></html>`)
 	out := injectWasmBootstrap(in, "counter", BROTLI, GothicTinyGo, false)

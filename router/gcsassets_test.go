@@ -95,7 +95,7 @@ func TestGCSAssetsStreamsWithTokenAndNegotiatesBrotli(t *testing.T) {
 		t.Errorf("content-type = %q, want the stored css type", got)
 	}
 	if got := w.Header().Get("Cache-Control"); got != "public, max-age=86400, stale-while-revalidate=604800" {
-		t.Errorf("cache-control = %q, want the revalidating rule for css", got)
+		t.Errorf("cache-control = %q, want the legacy revalidating rule for css (no stamp injected)", got)
 	}
 	if body := w.Body.String(); body != "brotli css" {
 		t.Errorf("body = %q, want the variant's content", body)
@@ -136,6 +136,28 @@ func TestGCSAssetsImmutableForImages(t *testing.T) {
 	}
 	if got := w.Header().Get("ETag"); got != `"etag-1"` {
 		t.Errorf("etag = %q, want the bucket's etag passed through", got)
+	}
+}
+
+// TestGCSAssetsStampedCacheIsImmutable pins the stamped profile: when the
+// deploy injects the build version, every /public/* name (styles.css and the
+// wasm binaries included) is immutable for a year, because a new build
+// changes the stamped URL instead of the content under a pinned name.
+func TestGCSAssetsStampedCacheIsImmutable(t *testing.T) {
+	t.Setenv("GOTHIC_ASSETS_VERSION", "1733241600")
+	handler, served := gcsTestServers(t, map[string]string{
+		"styles.css": "css body",
+	})
+
+	w := gcsGet(handler, "", "/public/styles.css")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	if got := served.Object; got != "styles.css" {
+		t.Errorf("object = %q, want the plain name", got)
+	}
+	if got := w.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		t.Errorf("cache-control = %q, want immutable for every asset under the stamped profile", got)
 	}
 }
 

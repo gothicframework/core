@@ -204,6 +204,41 @@ func TestRegisterRouteStaticCACHE_CONTROL_HEADERS(t *testing.T) {
 	resetGlobalCache()
 }
 
+func TestStaticPageCacheControlOverrideScopedToCdnProfile(t *testing.T) {
+	// The GCP CDN profile overrides the page cache header at startup (the
+	// assets-bucket wiring): the browser revalidates while the edge keeps
+	// caching. Everywhere else the year-long default stays untouched.
+	resetGlobalCache()
+	InitCache(CACHE_CONTROL_HEADERS, nil)
+
+	orig := pageCacheControl
+	defer func() { pageCacheControl = orig }()
+	pageCacheControl = "public, max-age=0, must-revalidate, s-maxage=31536000"
+
+	config := RouteConfig[string]{
+		Type:       STATIC,
+		HttpMethod: GET,
+		Middleware: func(w http.ResponseWriter, r *http.Request) string {
+			return "hello"
+		},
+	}
+
+	r := chi.NewRouter()
+	config.RegisterRoute(r, "/test", func(props string) templ.Component {
+		return mockComponent("<p>" + props + "</p>")
+	})
+
+	req := httptest.NewRequest("GET", "/test", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if cc := rec.Header().Get("Cache-Control"); cc != "public, max-age=0, must-revalidate, s-maxage=31536000" {
+		t.Errorf("override did not apply: Cache-Control = %q", cc)
+	}
+
+	resetGlobalCache()
+}
+
 func TestRegisterRouteStaticInMemory(t *testing.T) {
 	resetGlobalCache()
 	InitCache(IN_MEMORY, nil)

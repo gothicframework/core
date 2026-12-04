@@ -142,12 +142,18 @@ func streamGCSObject(w http.ResponseWriter, r *http.Request, cfg gcsAssetsConfig
 	return true
 }
 
-// gcsCacheControl mirrors the deploy's own object headers: content the site
-// cannot change without a new name (images, fonts, media) is immutable for a
-// year; everything else revalidates after a day and serves stale while it
+// gcsCacheControl mirrors the deploy's own object headers. When the deploy
+// stamps asset URLs (GOTHIC_ASSETS_VERSION), every /public/* name is
+// immutable for a year: a new build changes the stamped URL, so the browser
+// cache never pins stale content. Without the stamp, content the site cannot
+// change without a new name (images, fonts, media) is immutable for a year
+// and everything else revalidates after a day, serving stale while it
 // refreshes. A precompressed variant caches under its plain name's rules.
 func gcsCacheControl(object string) string {
 	plain := strings.TrimSuffix(strings.TrimSuffix(object, ".br"), ".gz")
+	if assetsVersion() != "" {
+		return "public, max-age=31536000, immutable"
+	}
 	switch kind := mime.TypeByExtension(path.Ext(plain)); {
 	case kind == "", strings.HasPrefix(kind, "text/html"):
 		// Unknown and HTML-ish names take the safe, revalidating default.

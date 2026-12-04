@@ -3,7 +3,10 @@ package helpers
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"strings"
 
+	"github.com/gothicframework/core/config"
 	"github.com/gothicframework/core/gothiccore"
 	"github.com/gothicframework/core/wasmexec"
 )
@@ -74,6 +77,44 @@ func injectGothicScopeDurable(html []byte, wasmName, durableKey string) []byte {
 // Math.random(), so identical HTTP responses from a CDN or cache do not collide
 // on the same selector. The fragment selector uses :not([data-gothic-scope]) to
 // target the first uninitialized wrapper with the matching wasm name.
+// assetsVersionQuery returns the ?v= suffix stamped onto /public/* asset URLs
+// when the deploy injected a build version (AssetsVersionEnv): the browser
+// treats a changed tag as a new resource, making redeploys visible on a plain
+// reload. Empty when unset, so legacy targets keep their plain URLs. The value
+// is sanitized to safe URL/JS characters (the deploy controls it, but the
+// suffix lands inside an inline script string).
+func assetsVersionQuery() string {
+	v := assetsVersion()
+	if v == "" {
+		return ""
+	}
+	return "?v=" + v
+}
+
+// assetsVersion returns the sanitized build version, or "" when unset.
+func assetsVersion() string {
+	v := os.Getenv(config.AssetsVersionEnv)
+	if v == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range v {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// applyAssetsStamping switches the serving profile to stamped-asset mode: the
+// page HTML revalidates in the browser on every load (the fresh HTML is what
+// carries the new stamped asset URLs, so a redeploy shows on a plain reload)
+// while the edge keeps caching (the deploy invalidates it). Profiles without
+// the stamp keep the default year-long browser TTL.
+func applyAssetsStamping() {
+	pageCacheControl = "public, max-age=0, must-revalidate, s-maxage=31536000"
+}
+
 func injectWasmBootstrap(html []byte, wasmName string, compression CompressionMethod, compiler WasmCompiler, multiplexed bool) []byte {
 	isFullPage := bytes.Contains(html, []byte("</body>"))
 
@@ -90,6 +131,10 @@ func injectWasmBootstrap(html []byte, wasmName string, compression CompressionMe
 	if compression == BROTLI {
 		ext = ".wasm.br"
 	}
+	// The stamped build version rides on the fetch URL: a new build changes
+	// the URL, so the browser fetches the fresh binary instead of pinning its
+	// cached copy (plain URL when the deploy injects no version).
+	ext += assetsVersionQuery()
 
 	runBody := plainRunBodyFmt
 	if multiplexed {
