@@ -91,8 +91,10 @@ func configTypeName(t ConfigType) string {
 		return "STATIC"
 	case DYNAMIC:
 		return "DYNAMIC"
-	default:
+	case ISR:
 		return "ISR"
+	default:
+		return "UNSET"
 	}
 }
 

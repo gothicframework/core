@@ -68,6 +68,15 @@ type RuntimeConfig struct {
 	CacheConfig *CacheConfig
 }
 
+// DefaultCacheBudgetPercent is the percentage of the environment's available
+// memory (IN_MEMORY) or available disk space (LOCAL_FILES) used as the cache
+// byte budget when CacheConfig.MaxBytes is zero.
+const DefaultCacheBudgetPercent = 10
+
+// DefaultCacheFallbackBytes is the cache byte budget used when automatic
+// resource detection is unavailable or fails to produce a usable limit.
+const DefaultCacheFallbackBytes = 32 << 20 // 32 MiB
+
 // CacheConfig carries backend-specific cache settings.
 type CacheConfig struct {
 	RedisURL          string
@@ -77,13 +86,27 @@ type CacheConfig struct {
 	Compression       bool
 	CompressionMethod CompressionMethod
 
-	// MaxEntries optionally bounds how many responses the IN_MEMORY backend
-	// holds, with least-recently-used eviction. The zero value keeps the
-	// store unbounded (the default): choose a bound when the app serves
-	// untrusted traffic, since the cache key includes the query string and
-	// unique query strings would otherwise grow memory without limit.
-	// High-cardinality sites (many parameterized pages) that need a bound
-	// are better served by the REDIS backend with maxmemory + allkeys-lru.
-	// Other backends ignore it.
+	// MaxBytes is the cache-space budget in bytes for the IN_MEMORY and
+	// LOCAL_FILES backends, with least-recently-used eviction. A positive
+	// value is an explicit byte budget. Zero selects an automatic budget of
+	// DefaultCacheBudgetPercent (10%) of the environment's available
+	// resource: for IN_MEMORY, the container memory limit when one is
+	// detected or total physical RAM otherwise, falling back to
+	// DefaultCacheFallbackBytes (32 MiB) when no limit can be detected; for
+	// LOCAL_FILES, the free space available to unprivileged users on the
+	// cache directory's filesystem, falling back to
+	// DefaultCacheFallbackBytes when detection fails. A negative value
+	// makes the byte budget unbounded. The REDIS backend ignores MaxBytes:
+	// Redis manages its own memory via its maxmemory policy (for example
+	// maxmemory + allkeys-lru).
+	MaxBytes int64
+
+	// MaxEntries is an optional cap on how many responses the IN_MEMORY and
+	// LOCAL_FILES backends hold, with least-recently-used eviction, alongside
+	// the primary MaxBytes budget. A positive value enforces an explicit
+	// entry-count cap; zero or a negative value applies no entry-count cap.
+	// MaxBytes independently bounds cache bytes; a negative MaxBytes disables
+	// that byte bound as well. The REDIS backend ignores MaxEntries: Redis
+	// manages its own memory via its maxmemory policy.
 	MaxEntries int
 }

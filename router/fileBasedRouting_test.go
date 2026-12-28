@@ -2,7 +2,9 @@ package helpers
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/gob"
 	"fmt"
 	"io"
 	"net"
@@ -1391,4 +1393,574 @@ func TestStatusCaptureHijack(t *testing.T) {
 			t.Error("Hijack must return an error when the underlying writer cannot hijack")
 		}
 	})
+}
+
+// --- Cache key isolation -------------------------------------------------------
+
+func TestCacheKeysIncludeMethodVersionAndQuery(t *testing.T) {
+	getPT := httptest.NewRequest("GET", "/docs?lang=PT", nil)
+	postPT := httptest.NewRequest("POST", "/docs?lang=PT", nil)
+	getEN := httptest.NewRequest("GET", "/docs?lang=EN", nil)
+
+	if got, want := pageCacheKey(getPT), "page:v2:GET:/docs?lang=PT"; got != want {
+		t.Errorf("pageCacheKey = %q, want %q", got, want)
+	}
+	if got, want := apiCacheKey(getPT), "api:v2:GET:/docs?lang=PT"; got != want {
+		t.Errorf("apiCacheKey = %q, want %q", got, want)
+	}
+	if pageCacheKey(getPT) == pageCacheKey(postPT) {
+		t.Error("page cache key must include the HTTP method")
+	}
+	if apiCacheKey(getPT) == apiCacheKey(postPT) {
+		t.Error("api cache key must include the HTTP method")
+	}
+	if pageCacheKey(getPT) == pageCacheKey(getEN) {
+		t.Error("page cache key must retain the full query string")
+	}
+	if apiCacheKey(getPT) == apiCacheKey(getEN) {
+		t.Error("api cache key must retain the full query string")
+	}
+}
+
+func TestApiStaticCacheSeparatesMethods(t *testing.T) {
+	resetGlobalCache()
+	InitCache(IN_MEMORY, nil)
+	defer resetGlobalCache()
+
+	var getCalls, postCalls int
+	r := chi.NewRouter()
+
+	getCfg := ApiRouteConfig{Type: STATIC, HttpMethod: GET}
+	getCfg.RegisterRoute(r, "/api/thing", func(w http.ResponseWriter, r *http.Request) {
+		getCalls++
+		w.Header().Set("Content-Type", "text/plain")
+		w.Write([]byte("GET"))
+	})
+	postCfg := ApiRouteConfig{Type: STATIC, HttpMethod: POST}
+	postCfg.RegisterRoute(r, "/api/thing", func(w http.ResponseWriter, r *http.Request) {
+		postCalls++
+		w.Header().Set("Content-Type", "text/plain")
+		w.Write([]byte("POST"))
+	})
+
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest("GET", "/api/thing", nil))
+		if rec.Body.String() != "GET" {
+			t.Errorf("GET request %d: body = %q, want GET", i+1, rec.Body.String())
+		}
+	}
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest("POST", "/api/thing", nil))
+		if rec.Body.String() != "POST" {
+			t.Errorf("POST request %d: body = %q, want POST", i+1, rec.Body.String())
+		}
+	}
+	if getCalls != 1 || postCalls != 1 {
+		t.Errorf("handler calls = GET:%d POST:%d, want 1 each", getCalls, postCalls)
+	}
+}
+
+func TestStaticPageCacheSeparatesQueryStrings(t *testing.T) {
+	resetGlobalCache()
+	InitCache(IN_MEMORY, nil)
+	defer resetGlobalCache()
+
+	calls := 0
+	cfg := RouteConfig[string]{
+		Type:       STATIC,
+		HttpMethod: GET,
+		Middleware: func(w http.ResponseWriter, r *http.Request) string {
+			calls++
+			return r.URL.Query().Get("lang")
+		},
+	}
+	r := chi.NewRouter()
+	cfg.RegisterRoute(r, "/docs", func(props string) templ.Component {
+		return mockComponent("<p>" + props + "</p>")
+	})
+
+	for round := 0; round < 2; round++ {
+		for _, lang := range []string{"PT", "EN"} {
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest("GET", "/docs?lang="+lang, nil))
+			if body := rec.Body.String(); body != "<p>"+lang+"</p>" {
+				t.Errorf("round %d lang=%s: body = %q", round+1, lang, body)
+			}
+		}
+	}
+	if calls != 2 {
+		t.Errorf("middleware calls = %d, want 2 (one per query string, then cache hits)", calls)
+	}
+}
+
+// --- CACHE_CONTROL_HEADERS error safety ---------------------------------------
+
+func TestPageMiddlewareCacheControlHeaders(t *testing.T) {
+	warnStaticAuthOnce = sync.Map{}
+	cases := []struct {
+		name         string
+		routeType    ConfigType
+		revalidate   int
+		status       int
+		middlewareCC string
+		wantCC       string
+	}{
+		{"static success default", STATIC, 0, http.StatusOK, "", "max-age=31536000"},
+		{"isr success default", ISR, 30, http.StatusOK, "", "max-age=30, stale-while-revalidate=30, stale-if-error=30"},
+		{"static success custom", STATIC, 0, http.StatusOK, "private, max-age=60", "private, max-age=60"},
+		{"isr success custom", ISR, 30, http.StatusOK, "private, max-age=60", "private, max-age=60"},
+		{"static abort 302", STATIC, 0, http.StatusFound, "", ""},
+		{"static abort 403", STATIC, 0, http.StatusForbidden, "", ""},
+		{"isr abort 302", ISR, 30, http.StatusFound, "", ""},
+		{"isr abort 403", ISR, 30, http.StatusForbidden, "", ""},
+		{"static abort custom header", STATIC, 0, http.StatusForbidden, "private, no-store", "private, no-store"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetGlobalCache()
+			InitCache(CACHE_CONTROL_HEADERS, nil)
+			defer resetGlobalCache()
+
+			cfg := RouteConfig[string]{
+				Type:            tc.routeType,
+				HttpMethod:      GET,
+				RevalidateInSec: tc.revalidate,
+				Middleware: func(w http.ResponseWriter, r *http.Request) string {
+					if tc.middlewareCC != "" {
+						if pre := w.Header().Get("Cache-Control"); pre != "" {
+							t.Errorf("framework Cache-Control set before middleware: %q", pre)
+						}
+						w.Header().Set("Cache-Control", tc.middlewareCC)
+					}
+					if tc.status >= 300 {
+						if tc.status == http.StatusFound {
+							w.Header().Set("Location", "/login")
+						}
+						w.WriteHeader(tc.status)
+						return ""
+					}
+					return "ok"
+				},
+			}
+			r := chi.NewRouter()
+			cfg.RegisterRoute(r, "/page", func(props string) templ.Component {
+				return mockComponent("<p>" + props + "</p>")
+			})
+
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest("GET", "/page", nil))
+
+			if rec.Code != tc.status {
+				t.Errorf("status = %d, want %d", rec.Code, tc.status)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != tc.wantCC {
+				t.Errorf("Cache-Control = %q, want %q", got, tc.wantCC)
+			}
+			if tc.status < 300 {
+				if body := rec.Body.String(); body != "<p>ok</p>" {
+					t.Errorf("body = %q, want <p>ok</p>", body)
+				}
+			} else if strings.Contains(rec.Body.String(), "<p>") {
+				t.Errorf("component rendered after abort: %q", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestApiCacheControlHeadersStatusHandling(t *testing.T) {
+	cases := []struct {
+		name       string
+		routeType  ConfigType
+		revalidate int
+		status     int
+		handlerCC  string
+		implicit   bool
+		wantCC     string
+	}{
+		{"static 200 default", STATIC, 0, http.StatusOK, "", false, "max-age=31536000"},
+		{"isr 200 default", ISR, 30, http.StatusOK, "", false, "max-age=30, stale-while-revalidate=30, stale-if-error=30"},
+		{"static implicit 200 default", STATIC, 0, http.StatusOK, "", true, "max-age=31536000"},
+		{"static 200 custom", STATIC, 0, http.StatusOK, "private, max-age=5", false, "private, max-age=5"},
+		{"static 404 no default", STATIC, 0, http.StatusNotFound, "", false, ""},
+		{"static 500 no default", STATIC, 0, http.StatusInternalServerError, "", false, ""},
+		{"isr 404 no default", ISR, 30, http.StatusNotFound, "", false, ""},
+		{"isr 500 no default", ISR, 30, http.StatusInternalServerError, "", false, ""},
+		{"static 404 custom", STATIC, 0, http.StatusNotFound, "private, no-store", false, "private, no-store"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetGlobalCache()
+			InitCache(CACHE_CONTROL_HEADERS, nil)
+			defer resetGlobalCache()
+
+			cfg := ApiRouteConfig{
+				Type:            tc.routeType,
+				HttpMethod:      GET,
+				RevalidateInSec: tc.revalidate,
+			}
+			r := chi.NewRouter()
+			cfg.RegisterRoute(r, "/api/status", func(w http.ResponseWriter, r *http.Request) {
+				if tc.handlerCC != "" {
+					w.Header().Set("Cache-Control", tc.handlerCC)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if tc.implicit {
+					w.Write([]byte(`{"ok":true}`))
+					return
+				}
+				w.WriteHeader(tc.status)
+				if tc.status == http.StatusOK {
+					w.Write([]byte(`{"ok":true}`))
+				}
+			})
+
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest("GET", "/api/status", nil))
+
+			if rec.Code != tc.status {
+				t.Errorf("status = %d, want %d", rec.Code, tc.status)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != tc.wantCC {
+				t.Errorf("Cache-Control = %q, want %q", got, tc.wantCC)
+			}
+		})
+	}
+}
+
+func TestCacheControlResponseWriterPassthrough(t *testing.T) {
+	rec := httptest.NewRecorder()
+	cw := newCacheControlResponseWriter(rec, "max-age=10")
+	var flusher http.Flusher = cw
+	flusher.Flush()
+	if got := rec.Header().Get("Cache-Control"); got != "max-age=10" {
+		t.Errorf("Flush path Cache-Control = %q, want max-age=10", got)
+	}
+	if cw.Unwrap() != rec {
+		t.Error("Unwrap should return the underlying writer")
+	}
+
+	errRec := httptest.NewRecorder()
+	errCW := newCacheControlResponseWriter(errRec, "max-age=10")
+	errCW.WriteHeader(http.StatusInternalServerError)
+	if got := errRec.Header().Get("Cache-Control"); got != "" {
+		t.Errorf("error response Cache-Control = %q, want empty", got)
+	}
+
+	hrec := &hijackableRecorder{ResponseRecorder: httptest.NewRecorder()}
+	hCW := newCacheControlResponseWriter(hrec, "max-age=10")
+	var hijacker http.Hijacker = hCW
+	if _, _, err := hijacker.Hijack(); err != nil {
+		t.Errorf("Hijack should delegate, got %v", err)
+	}
+	if !hrec.hijacked {
+		t.Error("Hijack did not reach the underlying writer")
+	}
+}
+
+// --- Cached API response headers ----------------------------------------------
+
+func TestApiCachedResponsePreservesShareableHeaders(t *testing.T) {
+	backends := []struct {
+		name string
+		init func(*testing.T)
+	}{
+		{"in-memory", func(t *testing.T) { InitCache(IN_MEMORY, nil) }},
+		{"local-files", func(t *testing.T) {
+			InitCache(LOCAL_FILES, &CacheConfig{CacheFilesPath: t.TempDir()})
+		}},
+	}
+
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			resetGlobalCache()
+			backend.init(t)
+			defer resetGlobalCache()
+
+			calls := 0
+			cfg := ApiRouteConfig{Type: STATIC, HttpMethod: GET}
+			r := chi.NewRouter()
+			cfg.RegisterRoute(r, "/api/headers", func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Security-Policy", "default-src 'self'")
+				w.Header().Set("Cache-Control", "private, max-age=60")
+				w.Header().Set("X-Custom", "kept")
+				w.Header().Set("Location", "/next")
+				w.Header().Set("Set-Cookie", "session=secret")
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`{"ok":true}`))
+			})
+
+			wantHeaders := map[string]string{
+				"Content-Type":            "application/json",
+				"Content-Security-Policy": "default-src 'self'",
+				"Cache-Control":           "private, max-age=60",
+				"X-Custom":                "kept",
+				"Location":                "/next",
+			}
+			for attempt := 0; attempt < 2; attempt++ {
+				rec := httptest.NewRecorder()
+				r.ServeHTTP(rec, httptest.NewRequest("GET", "/api/headers", nil))
+				if rec.Code != http.StatusOK {
+					t.Errorf("attempt %d: status = %d, want 200", attempt+1, rec.Code)
+				}
+				if body := rec.Body.String(); body != `{"ok":true}` {
+					t.Errorf("attempt %d: body = %q", attempt+1, body)
+				}
+				for header, want := range wantHeaders {
+					if got := rec.Header().Get(header); got != want {
+						t.Errorf("attempt %d: %s = %q, want %q", attempt+1, header, got, want)
+					}
+				}
+				if got := rec.Header().Get("Set-Cookie"); got != "" {
+					t.Errorf("attempt %d: Set-Cookie must not be replayed, got %q", attempt+1, got)
+				}
+			}
+			if calls != 1 {
+				t.Errorf("handler calls = %d, want 1 (second request from cache)", calls)
+			}
+
+			req := httptest.NewRequest("GET", "/api/headers", nil)
+			raw, ok := getGlobalCacheStore().Get(apiCacheKey(req))
+			if !ok {
+				t.Fatal("expected cached API entry")
+			}
+			resp, err := decodeCachedAPIResponse(raw)
+			if err != nil {
+				t.Fatalf("decode cached response: %v", err)
+			}
+			if _, exists := resp.Headers["Set-Cookie"]; exists {
+				t.Error("Set-Cookie must not be stored in cached response headers")
+			}
+			if values := resp.Headers["Cache-Control"]; len(values) != 1 || values[0] != "private, max-age=60" {
+				t.Errorf("stored Cache-Control = %v, want [private, max-age=60]", values)
+			}
+		})
+	}
+}
+
+func TestCaptureAPIResponseHeadersFiltersUnsafe(t *testing.T) {
+	h := http.Header{}
+	h.Set("Connection", "keep-alive, X-Hop-Only")
+	h.Set("Keep-Alive", "timeout=5")
+	h.Set("Proxy-Connection", "keep-alive")
+	h.Set("Proxy-Authenticate", "Basic")
+	h.Set("Proxy-Authorization", "secret")
+	h.Set("Te", "trailers")
+	h.Set("Trailer", "X-Trailer")
+	h.Set("Transfer-Encoding", "chunked")
+	h.Set("Upgrade", "websocket")
+	h.Set("Set-Cookie", "session=secret")
+	h.Set("Date", "Mon, 01 Jan 2024 00:00:00 GMT")
+	h.Set("Content-Length", "10")
+	h.Set("X-Hop-Only", "drop")
+	h.Set("Content-Type", "application/json")
+	h.Set("Content-Security-Policy", "default-src 'self'")
+	h.Set("Access-Control-Allow-Origin", "*")
+	h.Set("Cache-Control", "public, max-age=60")
+	h.Set("Location", "/next")
+	h.Add("X-Multi", "a")
+	h.Add("X-Multi", "b")
+
+	got := captureAPIResponseHeaders(h)
+	for _, forbidden := range []string{
+		"Connection", "Keep-Alive", "Proxy-Connection", "Proxy-Authenticate",
+		"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
+		"Set-Cookie", "Date", "Content-Length", "X-Hop-Only",
+	} {
+		if _, exists := got[forbidden]; exists {
+			t.Errorf("unsafe header %q captured", forbidden)
+		}
+	}
+	wantHeaders := map[string]string{
+		"Content-Type":                "application/json",
+		"Content-Security-Policy":     "default-src 'self'",
+		"Access-Control-Allow-Origin": "*",
+		"Cache-Control":               "public, max-age=60",
+		"Location":                    "/next",
+	}
+	for header, want := range wantHeaders {
+		if values := got[header]; len(values) != 1 || values[0] != want {
+			t.Errorf("captured %s = %v, want [%s]", header, values, want)
+		}
+	}
+	if values := got["X-Multi"]; len(values) != 2 || values[0] != "a" || values[1] != "b" {
+		t.Errorf("captured X-Multi = %v, want [a b]", values)
+	}
+	if empty := captureAPIResponseHeaders(http.Header{}); empty != nil {
+		t.Errorf("empty header capture = %v, want nil", empty)
+	}
+}
+
+func TestDecodeCachedAPIResponseLegacyWithoutHeaders(t *testing.T) {
+	type legacyCachedAPIResponse struct {
+		StatusCode  int
+		ContentType string
+		Body        []byte
+	}
+
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(legacyCachedAPIResponse{
+		StatusCode:  http.StatusCreated,
+		ContentType: "application/json",
+		Body:        []byte(`{"id":"legacy"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := decodeCachedAPIResponse(buf.Bytes())
+	if err != nil {
+		t.Fatalf("decode legacy response: %v", err)
+	}
+	if resp.StatusCode != http.StatusCreated || resp.ContentType != "application/json" || string(resp.Body) != `{"id":"legacy"}` {
+		t.Errorf("decoded legacy response = %+v", resp)
+	}
+	if len(resp.Headers) != 0 {
+		t.Errorf("legacy response Headers = %v, want zero value", resp.Headers)
+	}
+
+	rec := httptest.NewRecorder()
+	replayAPIResponse(rec, resp)
+	if rec.Code != http.StatusCreated {
+		t.Errorf("replayed status = %d, want 201", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Errorf("replayed Content-Type = %q, want application/json", got)
+	}
+	if body := rec.Body.String(); body != `{"id":"legacy"}` {
+		t.Errorf("replayed body = %q", body)
+	}
+}
+
+// --- Route config validation ----------------------------------------------------
+
+func TestRouteConfigValidation(t *testing.T) {
+	assertPanic := func(t *testing.T, wants []string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("expected panic; nothing panicked")
+			}
+			got := fmt.Sprint(r)
+			for _, want := range wants {
+				if !strings.Contains(got, want) {
+					t.Fatalf("panic = %q, want substring %q", got, want)
+				}
+			}
+		}()
+		fn()
+	}
+
+	page := func(t *testing.T, cfg RouteConfig[string], path string) {
+		t.Helper()
+		r := chi.NewRouter()
+		cfg.RegisterRoute(r, path, func(props string) templ.Component { return mockComponent("") })
+	}
+	api := func(t *testing.T, cfg ApiRouteConfig, path string) {
+		t.Helper()
+		r := chi.NewRouter()
+		cfg.RegisterRoute(r, path, func(w http.ResponseWriter, r *http.Request) {})
+	}
+
+	t.Run("page omitted Type and RevalidateInSec", func(t *testing.T) {
+		assertPanic(t, []string{"has no Type configured", "RevalidateInSec"}, func() {
+			page(t, RouteConfig[string]{HttpMethod: GET, Middleware: func(w http.ResponseWriter, r *http.Request) string { return "" }}, "/bad-omitted")
+		})
+	})
+
+	t.Run("page RevalidateInSec set without Type", func(t *testing.T) {
+		assertPanic(t, []string{"RevalidateInSec is only available for Type ISR", "set Type: routes.ISR"}, func() {
+			page(t, RouteConfig[string]{HttpMethod: GET, RevalidateInSec: 60, Middleware: func(w http.ResponseWriter, r *http.Request) string { return "" }}, "/bad-revalidate-no-type")
+		})
+	})
+
+	t.Run("page explicit ISR with zero RevalidateInSec", func(t *testing.T) {
+		assertPanic(t, []string{"RevalidateInSec", "> 0"}, func() {
+			page(t, RouteConfig[string]{Type: ISR, HttpMethod: GET, Middleware: func(w http.ResponseWriter, r *http.Request) string { return "" }}, "/bad-zero")
+		})
+	})
+
+	t.Run("page explicit ISR with negative RevalidateInSec", func(t *testing.T) {
+		assertPanic(t, []string{"RevalidateInSec", "> 0"}, func() {
+			page(t, RouteConfig[string]{Type: ISR, HttpMethod: GET, RevalidateInSec: -5, Middleware: func(w http.ResponseWriter, r *http.Request) string { return "" }}, "/bad-negative")
+		})
+	})
+
+	t.Run("page STATIC with RevalidateInSec", func(t *testing.T) {
+		assertPanic(t, []string{"RevalidateInSec is only available for Type ISR", "STATIC"}, func() {
+			page(t, RouteConfig[string]{Type: STATIC, HttpMethod: GET, RevalidateInSec: 10, Middleware: func(w http.ResponseWriter, r *http.Request) string { return "" }}, "/bad-static-reval")
+		})
+	})
+
+	t.Run("page DYNAMIC with RevalidateInSec", func(t *testing.T) {
+		assertPanic(t, []string{"RevalidateInSec is only available for Type ISR", "DYNAMIC"}, func() {
+			page(t, RouteConfig[string]{Type: DYNAMIC, HttpMethod: GET, RevalidateInSec: 10, Middleware: func(w http.ResponseWriter, r *http.Request) string { return "" }}, "/bad-dynamic-reval")
+		})
+	})
+
+	t.Run("API omitted Type", func(t *testing.T) {
+		assertPanic(t, []string{"has no Type configured"}, func() {
+			api(t, ApiRouteConfig{HttpMethod: GET}, "/api/bad-omitted")
+		})
+	})
+
+	t.Run("API RevalidateInSec set without Type", func(t *testing.T) {
+		assertPanic(t, []string{"RevalidateInSec is only available for Type ISR", "set Type: routes.ISR"}, func() {
+			api(t, ApiRouteConfig{HttpMethod: GET, RevalidateInSec: 60}, "/api/bad-revalidate-no-type")
+		})
+	})
+
+	t.Run("API explicit ISR with zero RevalidateInSec", func(t *testing.T) {
+		assertPanic(t, []string{"RevalidateInSec", "> 0"}, func() {
+			api(t, ApiRouteConfig{Type: ISR, HttpMethod: GET}, "/api/bad-zero")
+		})
+	})
+
+	t.Run("API STATIC with RevalidateInSec", func(t *testing.T) {
+		assertPanic(t, []string{"RevalidateInSec is only available for Type ISR"}, func() {
+			api(t, ApiRouteConfig{Type: STATIC, HttpMethod: GET, RevalidateInSec: 10}, "/api/bad-static-reval")
+		})
+	})
+
+	t.Run("valid routes still register", func(t *testing.T) {
+		r := chi.NewRouter()
+		isr := RouteConfig[string]{
+			Type:            ISR,
+			HttpMethod:      GET,
+			RevalidateInSec: 60,
+			Middleware:      func(w http.ResponseWriter, r *http.Request) string { return "ok" },
+		}
+		isr.RegisterRoute(r, "/valid-isr", func(props string) templ.Component { return mockComponent(props) })
+		stat := RouteConfig[string]{
+			Type:       STATIC,
+			HttpMethod: GET,
+			Middleware: func(w http.ResponseWriter, r *http.Request) string { return "ok" },
+		}
+		stat.RegisterRoute(r, "/valid-static", func(props string) templ.Component { return mockComponent(props) })
+		dyn := RouteConfig[string]{
+			Type:       DYNAMIC,
+			HttpMethod: GET,
+			Middleware: func(w http.ResponseWriter, r *http.Request) string { return "ok" },
+		}
+		dyn.RegisterRoute(r, "/valid-dynamic", func(props string) templ.Component { return mockComponent(props) })
+		apiCfg := ApiRouteConfig{Type: DYNAMIC, HttpMethod: GET}
+		apiCfg.RegisterRoute(r, "/api/valid", func(w http.ResponseWriter, r *http.Request) {})
+		apiISR := ApiRouteConfig{Type: ISR, HttpMethod: GET, RevalidateInSec: 30}
+		apiISR.RegisterRoute(r, "/api/valid-isr", func(w http.ResponseWriter, r *http.Request) {})
+	})
+}
+
+func TestConfigTypeZeroValueIsUNSET(t *testing.T) {
+	var ct ConfigType
+	if ct != UNSET {
+		t.Fatalf("zero ConfigType = %d, want UNSET", ct)
+	}
+	if got := configTypeName(UNSET); got != "UNSET" {
+		t.Errorf("configTypeName(UNSET) = %q, want UNSET", got)
+	}
 }

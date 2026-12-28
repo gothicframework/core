@@ -6,36 +6,46 @@ import (
 	"time"
 )
 
+// cacheEntryOverheadBytes approximates the per-entry bookkeeping cost (map
+// entry, slice header, list element) added to the stored key and data when
+// accounting the in-memory cache's byte budget.
+const cacheEntryOverheadBytes = 64
+
 type memoryCacheEntry struct {
 	data      []byte
+	size      int64
 	expiresAt time.Time
 	hasTTL    bool
 }
 
-// InMemoryCacheStore implements the CacheStore interface with an in-memory map
-// and optional least-recently-used eviction bounded by MaxEntries.
+// InMemoryCacheStore implements the CacheStore interface with an in-memory map,
+// least-recently-used eviction, and a byte budget.
 //
-// The LRU bookkeeping exists only when a bound is configured. Unbounded is the
-// default, and there a read takes the shared lock and touches no list: recording
-// recency would cost an exclusive lock on every Get plus a list element and an
-// index entry per key, to order a list nothing ever evicts from.
+// The byte budget is resolved from CacheConfig.MaxBytes: a positive value is an
+// explicit limit, zero uses DefaultCacheBudgetPercent of the detected memory
+// limit (or DefaultCacheFallbackBytes), and a negative value disables the byte
+// bound. The entry-count bound is optional: a positive MaxEntries sets an
+// explicit cap, while zero or a negative value applies no entry-count cap;
+// both bounds are enforced together. When neither bound is active the
+// store keeps no LRU bookkeeping: a read takes only the shared lock and records
+// no recency, avoiding an exclusive lock on every Get plus a list element and
+// an index entry per key for a list nothing ever evicts from.
 type InMemoryCacheStore struct {
 	mu         sync.RWMutex
 	entries    map[string]memoryCacheEntry
 	lru        *list.List
 	lruIndex   map[string]*list.Element
 	maxEntries int
+	maxBytes   int64
+	totalBytes int64
 	config     *CacheConfig
 }
 
 func NewInMemoryCacheStore(config *CacheConfig) *InMemoryCacheStore {
-	maxEntries := 0
-	if config != nil {
-		maxEntries = config.MaxEntries
-	}
 	s := &InMemoryCacheStore{
 		entries:    make(map[string]memoryCacheEntry),
-		maxEntries: maxEntries,
+		maxEntries: resolveCacheMaxEntries(config),
+		maxBytes:   resolveMemoryMaxBytes(config),
 		config:     config,
 	}
 	if s.bounded() {
@@ -45,9 +55,15 @@ func NewInMemoryCacheStore(config *CacheConfig) *InMemoryCacheStore {
 	return s
 }
 
+// memoryEntryWeight is the byte weight of one in-memory cache entry: the key,
+// the stored (possibly compressed) data, and the per-entry overhead.
+func memoryEntryWeight(key string, data []byte) int64 {
+	return int64(len(key)) + int64(len(data)) + cacheEntryOverheadBytes
+}
+
 // bounded reports whether eviction is configured. Everything LRU-related is
 // skipped when it is not.
-func (s *InMemoryCacheStore) bounded() bool { return s.maxEntries > 0 }
+func (s *InMemoryCacheStore) bounded() bool { return s.maxBytes > 0 || s.maxEntries > 0 }
 
 func (s *InMemoryCacheStore) Get(key string) ([]byte, bool) {
 	if s.bounded() {
@@ -62,12 +78,27 @@ func (s *InMemoryCacheStore) Get(key string) ([]byte, bool) {
 		return nil, false
 	}
 	if entry.hasTTL && time.Now().After(entry.expiresAt) {
-		s.mu.Lock()
-		delete(s.entries, key)
-		s.mu.Unlock()
+		s.removeEntry(key)
 		return nil, false
 	}
-	return s.decode(entry.data)
+	data, ok := s.decode(entry.data)
+	if !ok {
+		s.removeEntry(key)
+		return nil, false
+	}
+	return data, true
+}
+
+// removeEntry drops an entry reached through the unbounded read path,
+// subtracting its accounted size under the exclusive lock.
+func (s *InMemoryCacheStore) removeEntry(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, exists := s.entries[key]
+	if !exists {
+		return
+	}
+	s.removeLocked(key, entry)
 }
 
 // getBounded takes the exclusive lock because a hit promotes the key in the LRU
@@ -82,11 +113,13 @@ func (s *InMemoryCacheStore) getBounded(key string) ([]byte, bool) {
 	}
 
 	if entry.hasTTL && time.Now().After(entry.expiresAt) {
-		delete(s.entries, key)
-		if elem, ok := s.lruIndex[key]; ok {
-			s.lru.Remove(elem)
-			delete(s.lruIndex, key)
-		}
+		s.removeLocked(key, entry)
+		return nil, false
+	}
+
+	data, ok := s.decode(entry.data)
+	if !ok {
+		s.removeLocked(key, entry)
 		return nil, false
 	}
 
@@ -94,7 +127,18 @@ func (s *InMemoryCacheStore) getBounded(key string) ([]byte, bool) {
 		s.lru.MoveToFront(elem)
 	}
 
-	return s.decode(entry.data)
+	return data, true
+}
+
+// removeLocked removes an entry from the map and LRU index and subtracts its
+// accounted bytes. The caller holds the write lock.
+func (s *InMemoryCacheStore) removeLocked(key string, entry memoryCacheEntry) {
+	delete(s.entries, key)
+	if elem, ok := s.lruIndex[key]; ok {
+		s.lru.Remove(elem)
+		delete(s.lruIndex, key)
+	}
+	s.totalBytes -= entry.size
 }
 
 // decode reverses the compression applied by Set, if any.
@@ -121,35 +165,57 @@ func (s *InMemoryCacheStore) Set(key string, value []byte, ttl time.Duration) {
 		}
 	}
 
-	entry := memoryCacheEntry{data: data}
+	size := memoryEntryWeight(key, data)
+
+	// An entry larger than an active byte budget cannot fit: drop any prior
+	// value for the key and leave the other entries untouched.
+	if s.maxBytes > 0 && size > s.maxBytes {
+		if old, exists := s.entries[key]; exists {
+			s.removeLocked(key, old)
+		}
+		return
+	}
+
+	entry := memoryCacheEntry{data: data, size: size}
 	if ttl > 0 {
 		entry.hasTTL = true
 		entry.expiresAt = time.Now().Add(ttl)
 	}
 
-	_, exists := s.entries[key]
+	if old, exists := s.entries[key]; exists {
+		s.totalBytes -= old.size
+	}
+	s.totalBytes += entry.size
 	s.entries[key] = entry
 
 	if !s.bounded() {
 		return
 	}
 
-	if exists {
-		if elem, ok := s.lruIndex[key]; ok {
-			s.lru.MoveToFront(elem)
-		}
-		return
+	if elem, ok := s.lruIndex[key]; ok {
+		s.lru.MoveToFront(elem)
+	} else {
+		s.lruIndex[key] = s.lru.PushFront(key)
 	}
 
-	s.lruIndex[key] = s.lru.PushFront(key)
+	s.evictLocked()
+}
 
-	// Evict the least-recently-used entry when the insert took us over the bound.
-	if s.lru.Len() > s.maxEntries {
-		if back := s.lru.Back(); back != nil {
-			evictKey := back.Value.(string)
-			s.lru.Remove(back)
-			delete(s.lruIndex, evictKey)
+// evictLocked removes least-recently-used entries until both active bounds are
+// satisfied.
+func (s *InMemoryCacheStore) evictLocked() {
+	for (s.maxBytes > 0 && s.totalBytes > s.maxBytes) || (s.maxEntries > 0 && s.lru.Len() > s.maxEntries) {
+		back := s.lru.Back()
+		if back == nil {
+			break
+		}
+		evictKey, _ := back.Value.(string)
+		evicted, exists := s.entries[evictKey]
+		s.lru.Remove(back)
+		delete(s.lruIndex, evictKey)
+		if exists {
 			delete(s.entries, evictKey)
+			s.totalBytes -= evicted.size
 		}
 	}
 }
@@ -158,6 +224,7 @@ func (s *InMemoryCacheStore) Flush() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.entries = make(map[string]memoryCacheEntry)
+	s.totalBytes = 0
 	if s.bounded() {
 		s.lruIndex = make(map[string]*list.Element)
 		s.lru.Init()

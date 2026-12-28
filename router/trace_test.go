@@ -86,10 +86,15 @@ func TestTraceNilHookIdenticalOutput(t *testing.T) {
 				t.Fatal("hook must stay nil for this test")
 			}
 
+			revalidateInSec := 0
+			if tc.routeType == ISR {
+				revalidateInSec = 60
+			}
 			cfg := RouteConfig[any]{
-				Type:       tc.routeType,
-				HttpMethod: GET,
-				Middleware: func(w http.ResponseWriter, r *http.Request) any { return nil },
+				Type:            tc.routeType,
+				HttpMethod:      GET,
+				RevalidateInSec: revalidateInSec,
+				Middleware:      func(w http.ResponseWriter, r *http.Request) any { return nil },
 			}
 			r := chi.NewRouter()
 			cfg.RegisterRoute(r, "/x", stubPage[any]("<p>"+map[ConfigType]string{DYNAMIC: "d", STATIC: "s", ISR: "i"}[tc.routeType]+"</p>"))
