@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"github.com/a-h/templ"
-	helpers "github.com/gothicframework/core/render"
 	"github.com/go-chi/chi/v5"
+	helpers "github.com/gothicframework/core/render"
 )
 
 // routesGenTemplateFS embeds the generator template for src/routes/routes_gen.go.
@@ -37,7 +37,11 @@ const routesGenTemplatePath = "routes_gen.go.tmpl"
 type ConfigType int
 
 const (
-	ISR ConfigType = iota
+	// UNSET is the zero value: a route must choose ISR, STATIC, or DYNAMIC
+	// explicitly. Keeping a distinct unset value lets registration reject a
+	// forgotten Type instead of silently treating it as ISR.
+	UNSET ConfigType = iota
+	ISR
 	STATIC
 	DYNAMIC
 )
@@ -100,7 +104,31 @@ var DefaultApiConfig = ApiRouteConfig{
 	Type:       DYNAMIC,
 }
 
+// validateRouteConfig rejects a route whose cache configuration is invalid:
+// Type must be chosen explicitly; RevalidateInSec is only available for ISR
+// and must be positive there.
+func validateRouteConfig(kind string, configType ConfigType, revalidateInSec int, httpPath string) {
+	switch configType {
+	case UNSET:
+		if revalidateInSec != 0 {
+			panic(fmt.Sprintf("gothic: %s route %q sets RevalidateInSec but Type is not set; RevalidateInSec is only available for Type ISR — set Type: routes.ISR", kind, httpPath))
+		}
+		panic(fmt.Sprintf("gothic: %s route %q has no Type configured; set Type STATIC, DYNAMIC, or ISR with RevalidateInSec > 0", kind, httpPath))
+	case ISR:
+		if revalidateInSec <= 0 {
+			panic(fmt.Sprintf("gothic: %s route %q is ISR but RevalidateInSec is %d; RevalidateInSec must be > 0 for Type ISR", kind, httpPath, revalidateInSec))
+		}
+	case STATIC, DYNAMIC:
+		if revalidateInSec != 0 {
+			panic(fmt.Sprintf("gothic: %s route %q sets RevalidateInSec but Type is %s; RevalidateInSec is only available for Type ISR", kind, httpPath, configTypeName(configType)))
+		}
+	default:
+		panic(fmt.Sprintf("gothic: %s route %q has invalid Type %d; set Type STATIC, DYNAMIC, or ISR", kind, httpPath, int(configType)))
+	}
+}
+
 func (config *RouteConfig[T]) RegisterRoute(r chi.Router, httpPath string, component func(T) templ.Component) {
+	validateRouteConfig("page", config.Type, config.RevalidateInSec, httpPath)
 	config.Path = httpPath
 	wrapped := component
 	if config.ClientSideState != nil {
@@ -211,13 +239,26 @@ func (config *RouteConfig[T]) dynamicHandler(component func(T) templ.Component) 
 // keeps the edge caching while the browser revalidates.
 var pageCacheControl = "max-age=31536000"
 
+// pageCacheKey builds the cache key for a page response. The version prefix
+// isolates entries from older key formats, the method keeps different verbs on
+// the same path from colliding, and the full RequestURI retains query params.
+func pageCacheKey(r *http.Request) string {
+	return "page:v2:" + r.Method + ":" + r.URL.RequestURI()
+}
+
+// apiCacheKey builds the cache key for an API response using the same method
+// and query-string-aware scheme as pageCacheKey.
+func apiCacheKey(r *http.Request) string {
+	return "api:v2:" + r.Method + ":" + r.URL.RequestURI()
+}
+
 func (config *RouteConfig[T]) staticHandler(httpPath string, component func(T) templ.Component, store CacheStore, cacheType CacheType) http.HandlerFunc {
 	stageName := configTypeName(config.Type)
 	return func(w http.ResponseWriter, r *http.Request) {
 		traced := TraceHook != nil
-		// CACHE_CONTROL_HEADERS mode: set headers, run middleware, render directly (no store caching)
+		// CACHE_CONTROL_HEADERS mode: run middleware, then stamp the default
+		// header only on success when middleware has not chosen one.
 		if cacheType == CACHE_CONTROL_HEADERS {
-			w.Header().Set("Cache-Control", pageCacheControl)
 			var start time.Time
 			if traced {
 				start = time.Now()
@@ -239,12 +280,15 @@ func (config *RouteConfig[T]) staticHandler(httpPath string, component func(T) t
 				}
 				return
 			}
+			if w.Header().Get("Cache-Control") == "" {
+				w.Header().Set("Cache-Control", pageCacheControl)
+			}
 			config.Render(r, w, component(middlewareResult))
 			return
 		}
 
 		// Check cache
-		key := r.URL.RequestURI()
+		key := pageCacheKey(r)
 		if cached, ok := store.Get(key); ok {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Write(cached)
@@ -309,12 +353,9 @@ func (config *RouteConfig[T]) isrHandler(httpPath string, component func(T) temp
 	stageName := configTypeName(config.Type)
 	return func(w http.ResponseWriter, r *http.Request) {
 		traced := TraceHook != nil
-		// CACHE_CONTROL_HEADERS mode: set headers, run middleware, render directly (no store caching)
+		// CACHE_CONTROL_HEADERS mode: run middleware, then stamp the default
+		// header only on success when middleware has not chosen one.
 		if cacheType == CACHE_CONTROL_HEADERS {
-			w.Header().Set("Cache-Control", fmt.Sprintf(
-				"max-age=%v, stale-while-revalidate=%v, stale-if-error=%v",
-				config.RevalidateInSec, config.RevalidateInSec, config.RevalidateInSec,
-			))
 			var start time.Time
 			if traced {
 				start = time.Now()
@@ -336,12 +377,18 @@ func (config *RouteConfig[T]) isrHandler(httpPath string, component func(T) temp
 				}
 				return
 			}
+			if w.Header().Get("Cache-Control") == "" {
+				w.Header().Set("Cache-Control", fmt.Sprintf(
+					"max-age=%v, stale-while-revalidate=%v, stale-if-error=%v",
+					config.RevalidateInSec, config.RevalidateInSec, config.RevalidateInSec,
+				))
+			}
 			config.Render(r, w, component(middlewareResult))
 			return
 		}
 
 		// Check cache
-		key := r.URL.RequestURI()
+		key := pageCacheKey(r)
 		if cached, ok := store.Get(key); ok {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Write(cached)
@@ -427,6 +474,7 @@ type ApiRouteConfig struct {
 }
 
 func (config *ApiRouteConfig) RegisterRoute(r chi.Router, httpPath string, fn func(w http.ResponseWriter, r *http.Request)) {
+	validateRouteConfig("API", config.Type, config.RevalidateInSec, httpPath)
 	handler := config.resolveApiHandler(fn, httpPath)
 
 	switch config.HttpMethod {
@@ -446,7 +494,59 @@ func (config *ApiRouteConfig) RegisterRoute(r chi.Router, httpPath string, fn fu
 type cachedAPIResponse struct {
 	StatusCode  int
 	ContentType string
+	Headers     map[string][]string
 	Body        []byte
+}
+
+// unshareableAPIResponseHeaders lists headers that must not be stored in the
+// shared cache or replayed to another client: hop-by-hop headers, per-client
+// cookies, the origin-generated Date, and the body-length header.
+var unshareableAPIResponseHeaders = map[string]struct{}{
+	"Connection":          {},
+	"Proxy-Connection":    {},
+	"Keep-Alive":          {},
+	"Proxy-Authenticate":  {},
+	"Proxy-Authorization": {},
+	"Te":                  {},
+	"Trailer":             {},
+	"Transfer-Encoding":   {},
+	"Upgrade":             {},
+	"Set-Cookie":          {},
+	"Date":                {},
+	"Content-Length":      {},
+}
+
+// captureAPIResponseHeaders copies the shareable response headers for caching.
+// Headers named in Connection are treated as hop-by-hop as well.
+func captureAPIResponseHeaders(h http.Header) map[string][]string {
+	if len(h) == 0 {
+		return nil
+	}
+
+	connectionNames := make(map[string]struct{})
+	for _, value := range h.Values("Connection") {
+		for _, token := range strings.Split(value, ",") {
+			if name := http.CanonicalHeaderKey(strings.TrimSpace(token)); name != "" {
+				connectionNames[name] = struct{}{}
+			}
+		}
+	}
+
+	headers := make(map[string][]string, len(h))
+	for name, values := range h {
+		canonical := http.CanonicalHeaderKey(name)
+		if _, skip := unshareableAPIResponseHeaders[canonical]; skip {
+			continue
+		}
+		if _, skip := connectionNames[canonical]; skip {
+			continue
+		}
+		headers[canonical] = append(headers[canonical], values...)
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return headers
 }
 
 func encodeCachedAPIResponse(resp cachedAPIResponse) ([]byte, error) {
@@ -466,7 +566,12 @@ func decodeCachedAPIResponse(data []byte) (cachedAPIResponse, error) {
 }
 
 func replayAPIResponse(w http.ResponseWriter, resp cachedAPIResponse) {
-	if resp.ContentType != "" {
+	for name, values := range resp.Headers {
+		for _, value := range values {
+			w.Header().Add(name, value)
+		}
+	}
+	if resp.ContentType != "" && w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", resp.ContentType)
 	}
 	w.WriteHeader(resp.StatusCode)
@@ -506,30 +611,39 @@ func (config *ApiRouteConfig) resolveApiHandler(fn func(http.ResponseWriter, *ht
 	}
 }
 
+// serveAPIWithCacheControlHeaders runs an API handler through a writer that
+// stamps the framework Cache-Control default only on successful responses and
+// preserves any Cache-Control the handler set itself.
+func (config *ApiRouteConfig) serveAPIWithCacheControlHeaders(w http.ResponseWriter, r *http.Request, cacheControl string, fn func(http.ResponseWriter, *http.Request)) {
+	cw := newCacheControlResponseWriter(w, cacheControl)
+	if TraceHook != nil {
+		start := time.Now()
+		in := traceCaptureRequest(r)
+		tw := &traceWriter{ResponseWriter: cw}
+		fn(tw, r)
+		cw.finish()
+		traceStage(r.Context(), TraceEvent{
+			Kind:  "api",
+			Name:  configTypeName(config.Type),
+			MS:    time.Since(start).Milliseconds(),
+			Bytes: tw.written,
+			In:    in,
+			Out:   traceTrunc(tw.out()),
+		})
+		return
+	}
+	fn(cw, r)
+	cw.finish()
+}
+
 func (config *ApiRouteConfig) apiStaticHandler(fn func(http.ResponseWriter, *http.Request), httpPath string, store CacheStore, cacheType CacheType) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if cacheType == CACHE_CONTROL_HEADERS {
-			w.Header().Set("Cache-Control", "max-age=31536000")
-			if TraceHook != nil {
-				start := time.Now()
-				in := traceCaptureRequest(r)
-				tw := &traceWriter{ResponseWriter: w}
-				fn(tw, r)
-				traceStage(r.Context(), TraceEvent{
-					Kind:  "api",
-					Name:  configTypeName(config.Type),
-					MS:    time.Since(start).Milliseconds(),
-					Bytes: tw.written,
-					In:    in,
-					Out:   traceTrunc(tw.out()),
-				})
-				return
-			}
-			fn(w, r)
+			config.serveAPIWithCacheControlHeaders(w, r, "max-age=31536000", fn)
 			return
 		}
 
-		key := "api:" + r.URL.RequestURI()
+		key := apiCacheKey(r)
 		if cached, ok := store.Get(key); ok {
 			resp, err := decodeCachedAPIResponse(cached)
 			if err == nil {
@@ -557,6 +671,7 @@ func (config *ApiRouteConfig) apiStaticHandler(fn func(http.ResponseWriter, *htt
 		resp := cachedAPIResponse{
 			StatusCode:  rec.Code,
 			ContentType: rec.Header().Get("Content-Type"),
+			Headers:     captureAPIResponseHeaders(rec.Header()),
 			Body:        rec.Body.Bytes(),
 		}
 		// Cache only when status < 500: 5xx is transient, 4xx stays cacheable.
@@ -582,30 +697,15 @@ func (config *ApiRouteConfig) apiStaticHandler(fn func(http.ResponseWriter, *htt
 func (config *ApiRouteConfig) apiISRHandler(fn func(http.ResponseWriter, *http.Request), httpPath string, store CacheStore, cacheType CacheType) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if cacheType == CACHE_CONTROL_HEADERS {
-			w.Header().Set("Cache-Control", fmt.Sprintf(
+			cacheControl := fmt.Sprintf(
 				"max-age=%v, stale-while-revalidate=%v, stale-if-error=%v",
 				config.RevalidateInSec, config.RevalidateInSec, config.RevalidateInSec,
-			))
-			if TraceHook != nil {
-				start := time.Now()
-				in := traceCaptureRequest(r)
-				tw := &traceWriter{ResponseWriter: w}
-				fn(tw, r)
-				traceStage(r.Context(), TraceEvent{
-					Kind:  "api",
-					Name:  configTypeName(config.Type),
-					MS:    time.Since(start).Milliseconds(),
-					Bytes: tw.written,
-					In:    in,
-					Out:   traceTrunc(tw.out()),
-				})
-				return
-			}
-			fn(w, r)
+			)
+			config.serveAPIWithCacheControlHeaders(w, r, cacheControl, fn)
 			return
 		}
 
-		key := "api:" + r.URL.RequestURI()
+		key := apiCacheKey(r)
 		if cached, ok := store.Get(key); ok {
 			resp, err := decodeCachedAPIResponse(cached)
 			if err == nil {
@@ -634,6 +734,7 @@ func (config *ApiRouteConfig) apiISRHandler(fn func(http.ResponseWriter, *http.R
 		resp := cachedAPIResponse{
 			StatusCode:  rec.Code,
 			ContentType: rec.Header().Get("Content-Type"),
+			Headers:     captureAPIResponseHeaders(rec.Header()),
 			Body:        rec.Body.Bytes(),
 		}
 		// Cache only when status < 500: 5xx is transient, 4xx stays cacheable.

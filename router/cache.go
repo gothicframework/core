@@ -28,13 +28,26 @@ const (
 	REDIS                 = config.REDIS
 	LOCAL_FILES           = config.LOCAL_FILES
 
-	CDN = config.CDN
-	DISK        = config.DISK
-	EMBEDDED        = config.EMBEDDED
+	CDN      = config.CDN
+	DISK     = config.DISK
+	EMBEDDED = config.EMBEDDED
 
 	GZIP   = config.GZIP
 	BROTLI = config.BROTLI
+
+	DefaultCacheBudgetPercent = config.DefaultCacheBudgetPercent
+	DefaultCacheFallbackBytes = config.DefaultCacheFallbackBytes
 )
+
+// resolveCacheMaxEntries normalizes the optional CacheConfig.MaxEntries bound
+// for the in-memory and local-files stores: a positive value is an explicit
+// entry cap; zero, negative, or a nil config applies no entry-count cap.
+func resolveCacheMaxEntries(cacheConfig *CacheConfig) int {
+	if cacheConfig != nil && cacheConfig.MaxEntries > 0 {
+		return cacheConfig.MaxEntries
+	}
+	return 0
+}
 
 type CacheStore interface {
 	Get(key string) ([]byte, bool)

@@ -64,6 +64,78 @@ func (s *statusCapture) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return nil, nil, fmt.Errorf("statusCapture: underlying ResponseWriter does not implement http.Hijacker")
 }
 
+// cacheControlResponseWriter applies a default Cache-Control header just
+// before a successful (status < 300) response is committed, unless the handler
+// already set its own Cache-Control. Error responses never receive the default.
+type cacheControlResponseWriter struct {
+	http.ResponseWriter
+	cacheControl string
+	wroteHeader  bool
+}
+
+func newCacheControlResponseWriter(w http.ResponseWriter, cacheControl string) *cacheControlResponseWriter {
+	return &cacheControlResponseWriter{ResponseWriter: w, cacheControl: cacheControl}
+}
+
+func (c *cacheControlResponseWriter) applyDefault() {
+	if c.Header().Get("Cache-Control") == "" {
+		c.Header().Set("Cache-Control", c.cacheControl)
+	}
+}
+
+func (c *cacheControlResponseWriter) WriteHeader(code int) {
+	// Informational responses do not commit the final status, except 101.
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		c.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if !c.wroteHeader {
+		c.wroteHeader = true
+		if code >= 200 && code < 300 {
+			c.applyDefault()
+		}
+	}
+	c.ResponseWriter.WriteHeader(code)
+}
+
+func (c *cacheControlResponseWriter) Write(b []byte) (int, error) {
+	if !c.wroteHeader {
+		c.wroteHeader = true
+		c.applyDefault()
+	}
+	return c.ResponseWriter.Write(b)
+}
+
+// finish applies the default when a handler returned without writing, leaving
+// the server to emit an implicit 200 response.
+func (c *cacheControlResponseWriter) finish() {
+	if !c.wroteHeader {
+		c.wroteHeader = true
+		c.applyDefault()
+	}
+}
+
+func (c *cacheControlResponseWriter) Unwrap() http.ResponseWriter {
+	return c.ResponseWriter
+}
+
+func (c *cacheControlResponseWriter) Flush() {
+	if !c.wroteHeader {
+		c.wroteHeader = true
+		c.applyDefault()
+	}
+	if f, ok := c.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (c *cacheControlResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := c.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, fmt.Errorf("cacheControlResponseWriter: underlying ResponseWriter does not implement http.Hijacker")
+}
+
 // warnStaticAuthOnce ensures that warnStaticAuthRejected prints at most one
 // yellow warning per route path, regardless of how many requests trigger it.
 var warnStaticAuthOnce sync.Map
