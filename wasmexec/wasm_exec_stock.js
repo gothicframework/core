@@ -116,6 +116,9 @@
 					return f;
 				}
 
+				if (this._released) {
+					throw new Error("Go instance has been released");
+				}
 				const id = v_ref & 0xffffffffn;
 				return this._values[id];
 			}
@@ -151,6 +154,9 @@
 						return (nanHead << 32n) | 4n;
 				}
 
+				if (this._released) {
+					throw new Error("Go instance has been released");
+				}
 				let id = this._ids.get(v);
 				if (id === undefined) {
 					id = this._idPool.pop();
@@ -198,7 +204,6 @@
 				return decoder.decode(new DataView(this._inst.exports.memory.buffer, ptr, len));
 			}
 
-			const timeOrigin = Date.now() - performance.now();
 			const wasi_EBADF = 8;
 			const wasi_ENOSYS = 52;
 			this.importObject = {
@@ -258,8 +263,10 @@
 				gojs: {
 					// func ticks() int64
 					"runtime.ticks": () => {
-						return BigInt((timeOrigin + performance.now()) * 1e6);
+						return BigInt(Math.floor(performance.now() * 1e6));
 					},
+
+					"runtime.walltime": () => BigInt(Date.now()) * 1000000n,
 
 					// func getRandomData(r []byte)
 					"runtime.getRandomData": (slice_ptr, slice_len, slice_cap) => {
@@ -272,8 +279,12 @@
 					"runtime.sleepTicks": (timeout) => {
 						// Do not sleep, only reactivate the scheduler after the given
 						// timeout, keeping exactly one pending wakeup.
-						const ms = Number(timeout) / 1e6;
-						const due = Date.now() + ms;
+						// Round up to a whole millisecond. Some hosts (Cloudflare
+						// Workers) only advance the clock by a timer's delay rounded
+						// down to a millisecond, so a fractional remainder would be
+						// slept again and again without the clock ever moving.
+						const ms = Math.ceil(Number(timeout) / 1e6);
+						const due = performance.now() + ms;
 						if (this._scheduledWakeup !== undefined) {
 							if (this._scheduledWakeupDue <= due) return;
 							clearTimeout(this._scheduledWakeup);
@@ -281,7 +292,7 @@
 						this._scheduledWakeupDue = due;
 						this._scheduledWakeup = setTimeout(() => {
 							this._scheduledWakeup = undefined;
-							if (this.exited) return;
+							if (this.exited || this._released) return;
 							try {
 								this._inst.exports.go_scheduler();
 							} catch (e) {
@@ -292,8 +303,7 @@
 
 					// func finalizeRef(v ref)
 					"syscall/js.finalizeRef": (v_ref) => {
-						// Note: TinyGo does not support finalizers so this is only called
-						// for one specific case, by js.go:jsString. and can/might leak memory.
+						if (this._released) return;
 						const id = v_ref & 0xffffffffn;
 						if (this._goRefCounts?.[id] !== undefined) {
 							this._goRefCounts[id]--;
@@ -499,6 +509,7 @@
 			this._ids = new Map();  // mapping from JS values to reference ids
 			this._idPool = [];      // unused ids that have been garbage collected
 			this.exited = false;    // whether the Go program has exited
+			this._released = false; // whether releaseBridge has run
 			// A wakeup left pending by a previous run would otherwise suppress the
 			// first one this run asks for, and the scheduler would never start.
 			if (this._scheduledWakeup !== undefined) {
@@ -535,29 +546,30 @@
 			}
 		}
 
-		// releaseBridge releases every JS value that Go has a reference to,
-		// except the predefined ones. Call it once the host is done with the
-		// instance: a stopped program never runs finalizers, so values held
-		// by its goroutines would otherwise stay pinned for as long as the
-		// module object is kept alive. Using the instance afterwards is
-		// undefined.
+		// Call releaseBridge when the host is done with this instance.
+		// It drops dynamic JS references and cancels the pending wakeup.
+		// Further access to the reference table throws, but this does not
+		// disable WebAssembly exports that run without the bridge.
 		releaseBridge() {
-			if (!this._values) {
+			if (!this._values || this._released) {
 				return;
 			}
-			this._idPool = [];
-			for (let id = this._predefinedValueCount; id < this._values.length; id++) {
-				const v = this._values[id];
-				if (v !== null && v !== undefined) {
-					this._ids.delete(v);
-				}
-				this._values[id] = null;
-				this._goRefCounts[id] = 0;
-				this._idPool.push(id);
+			if (this._scheduledWakeup !== undefined) {
+				clearTimeout(this._scheduledWakeup);
+				this._scheduledWakeup = undefined;
 			}
+			this._values.length = this._predefinedValueCount;
+			this._goRefCounts.length = 0;
+			this._ids = new Map();
+			this._idPool = [];
+			this._pendingEvent = null;
+			this._released = true;
 		}
 
 		_resume() {
+			if (this._released) {
+				throw new Error("Go instance has been released");
+			}
 			if (this.exited) {
 				throw new Error("Go program has already exited");
 			}
@@ -574,6 +586,9 @@
 		_makeFuncWrapper(id) {
 			const go = this;
 			return function() {
+				if (go._released) {
+					throw new Error("Go instance has been released");
+				}
 				const event = { id: id, this: this, args: arguments };
 				go._pendingEvent = event;
 				go._resume();
@@ -582,4 +597,3 @@
 		}
 	}
 })();
-

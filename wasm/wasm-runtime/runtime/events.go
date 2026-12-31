@@ -84,7 +84,7 @@ func GothicRegisterWithCore(scopeID, schemaID, schema string) {
 		return nil
 	})
 	keep = append(keep, ack)
-	doc.Call("addEventListener", "gothic:core:ack:"+scopeID, ack)
+	addScopedDocListener("gothic:core:ack:"+scopeID, ack)
 
 	// Build the register CustomEvent and its microtask dispatch callback ONCE and
 	// reuse them across every (re)fire. The detail {scopeId, schemaId, schema} is
@@ -122,7 +122,7 @@ func GothicRegisterWithCore(scopeID, schemaID, schema string) {
 		return nil
 	})
 	keep = append(keep, online)
-	doc.Call("addEventListener", "gothic:core:online", online)
+	addScopedDocListener("gothic:core:online", online)
 
 	// First attempt (covers core-already-up).
 	fire()

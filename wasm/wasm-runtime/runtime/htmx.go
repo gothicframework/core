@@ -180,8 +180,7 @@ func (htmxAPI) Ajax(method, url string, opts ...AjaxOpts) {
 }
 
 // Swap replaces content at the target selector with html using the given swap
-// style (default InnerHTML), then runs htmx.process on the target so any nested
-// Gothic stateful components / hx-* attributes in the injected HTML boot.
+// style (default InnerHTML). HTMX processes inserted nodes during settle.
 //
 // SECURITY: Swap runs with htmx's allowScriptTags behavior — <script> tags in
 // html execute. Only ever swap HTML you trust (your own templates / your BFF),
@@ -197,10 +196,10 @@ func (htmxAPI) Swap(target, html string, s ...SwapStrategy) {
 	}
 	spec := js.Global().Get("Object").New()
 	spec.Set("swapStyle", string(style))
+	// Don't call process here. It would start hx-trigger="load" early:
+	// the request class changes the node's attribute hash, so settle would
+	// reset its request generation and discard the pending response.
 	hx.Call("swap", target, html, spec)
-	// Boot nested stateful components / hx-* wiring in the swapped subtree.
-	// htmx.process resolves a selector string itself (kt: e=y(e)).
-	hx.Call("process", target)
 }
 
 // Process runs htmx.process on the target, wiring hx-* attributes on any freshly
@@ -374,6 +373,7 @@ type hxReg struct {
 	scope    string
 	event    string
 	sel      string
+	target   js.Value // original bound element; cleared after htmx.off
 	f        js.Func
 	bound    bool
 	released bool
@@ -386,17 +386,16 @@ var hxRegs []*hxReg
 
 // release detaches the listener (htmx.off) and releases its js.Func, once.
 //
-// The off() call is skipped when its target no longer exists: on the normal
-// teardown path the scope root [data-gothic-scope="X"] has ALREADY been removed
-// from the DOM (the MutationObserver fires __gothicTeardown on removedNodes), so
-// htmx.off → document.querySelector(sel) → null → null.removeEventListener throws
-// a JS TypeError, which surfaces as a Go panic and traps the instance
-// mid-teardown (there is no recover on wasm32 to swallow it). Skipping is
-// correct, not merely safe: the browser dropped the detached element's listeners
-// already. What must NEVER be skipped is the Release below — the js.Func's
-// _values bridge slot is otherwise leaked, one per On per mount, i.e. monotonic
-// growth on a repeatedly-swapped component. For the Off()-while-mounted path the
-// root still exists, off() runs, and Release runs exactly once (released guard).
+// For subtree listeners the bound element is kept on hxReg instead of resolving
+// the selector again: on the normal teardown path the scope root
+// [data-gothic-scope="X"] has ALREADY been removed from the DOM (the
+// MutationObserver fires __gothicTeardown on removedNodes), so htmx.off with the
+// selector → document.querySelector(sel) → null → null.removeEventListener would
+// throw a JS TypeError and trap the instance mid-teardown (there is no recover on
+// wasm32). htmx.off on the original element still detaches the listener and then
+// the reference is dropped so the detached element can be collected. The js.Func
+// Release must never be skipped — its _values bridge slot is otherwise leaked,
+// one per On per mount.
 func (r *hxReg) release(hx js.Value) {
 	if r.released {
 		return
@@ -406,26 +405,19 @@ func (r *hxReg) release(hx js.Value) {
 	// and still exposes off. A deferred registration whose core never came online
 	// (or that tore down before it did) is unbound — there is nothing to htmx.off,
 	// and hx may even be undefined here.
-	if r.bound && !hx.IsUndefined() && isJSFunc(hx.Get("off")) && offTargetExists(r.sel) {
-		hxOnOff(hx, "off", r.sel, r.event, r.f)
+	if r.bound && !hx.IsUndefined() && isJSFunc(hx.Get("off")) {
+		if r.sel == "" {
+			hx.Call("off", r.event, r.f.Value)
+		} else if r.target.Truthy() {
+			hx.Call("off", r.target, r.event, r.f.Value)
+		}
 	}
+	r.target = js.Undefined()
 	r.f.Release() // always — the only GC path for the listener js.Func
 }
 
 // isJSFunc reports whether v is a callable JS value.
 func isJSFunc(v js.Value) bool { return v.Type() == js.TypeFunction }
-
-// offTargetExists reports whether htmx.off's target for sel is still resolvable.
-// An empty sel means the document-wide binding (htmx resolves it to document.body),
-// which outlives every component. A non-empty sel is a selector scopeSelector already
-// resolved once at registration, so it is syntactically valid and querySelector on it
-// cannot throw — it just returns null once the scope root has been swapped away.
-func offTargetExists(sel string) bool {
-	if sel == "" {
-		return true
-	}
-	return doc().Call("querySelector", sel).Truthy()
-}
 
 // bind performs the deferred htmx.on exactly once, and only while the
 // registration is still live (a teardown before the core came online marks it
@@ -434,8 +426,18 @@ func (r *hxReg) bind(hx js.Value) {
 	if r.bound || r.released {
 		return
 	}
+	if r.sel == "" {
+		r.bound = true
+		hx.Call("on", r.event, r.f.Value)
+		return
+	}
+	el := doc().Call("querySelector", r.sel)
+	if !el.Truthy() {
+		return // nothing to attach to; teardown still releases f
+	}
+	r.target = el
 	r.bound = true
-	hxOnOff(hx, "on", r.sel, r.event, r.f)
+	hx.Call("on", el, r.event, r.f.Value)
 }
 
 // hxRegister wires an On (subtree=true) or OnGlobal (subtree=false) listener:
@@ -507,16 +509,6 @@ func deferHxBind(reg *hxReg) {
 	OnUnmount(cleanup)
 }
 
-// hxOnOff calls htmx.on / htmx.off, picking the 2-arg document form (sel == "")
-// or the 3/4-arg selector-targeted form.
-func hxOnOff(hx js.Value, method, sel, event string, f js.Func) {
-	if sel == "" {
-		hx.Call(method, event, f.Value)
-		return
-	}
-	hx.Call(method, sel, event, f.Value)
-}
-
 // scopedEventListener builds a js.Func that re-establishes the captured scope
 // (runInScope) and forwards the DOM Event to fn — the event-carrying twin of
 // events.go's no-arg scopedListener. Capturing the scope pins the handler to the
@@ -535,10 +527,9 @@ func scopedEventListener(scope string, fn func(JSValue)) js.Func {
 
 // scopeSelector returns the CSS selector for a scope's root element, or "" (bind
 // document-wide) for the "_default"/host scope or when no such element exists —
-// which keeps htmx.on from throwing on a null target. A selector string (not a
-// captured element js.Value) is used deliberately: TinyGo's wasm_exec only
-// finalizes string refs, so holding an element ref for the page lifetime would
-// leak a _values slot, whereas a string is GC-clean.
+// which keeps htmx.on from throwing on a null target. The selector is stored on
+// the registration so a deferred bind resolves the element later; once bound, the
+// element itself is kept on hxReg for htmx.off and dropped on release.
 func scopeSelector(scope string) string {
 	if scope == "" || scope == "_default" {
 		return ""

@@ -192,6 +192,14 @@ const JS = `// gothic-core.js — shared idempotent Gothic WASM runtime.
             return inner?(inner.dataset.gothicDurableKey||''):'';
         };
     }
+    // Promise reactions cannot be detached. Check the original scope object
+    // before entering Go, even if another mount has reused the same scope ID.
+    if(!window.__gothicScopedThen){
+        window.__gothicScopedThen=function(reg,promise,ok,fail){
+            promise.then(function(value){if(!reg.__unmounted)return ok(value);},
+                         function(err){if(!reg.__unmounted)return fail(err);});
+        };
+    }
     if(!window.__gothicInstances){window.__gothicInstances={};}
     if(!window.__gothicTeardown){
         window.__gothicTeardown=function(id){
@@ -201,6 +209,7 @@ const JS = `// gothic-core.js — shared idempotent Gothic WASM runtime.
             window.__gothicTearingDown[id]=1;
             var reg=window.__gothic_registry&&window.__gothic_registry[id];
             if(reg){
+                reg.__unmounted=true;
                 if(reg.__onUnmounts){for(var u=0;u<reg.__onUnmounts.length;u++){var F=reg.__onUnmounts[u];if(F){try{F();}catch(e){}}}}
                 if(reg.__listeners){
                     for(var i=0;i<reg.__listeners.length;i++){

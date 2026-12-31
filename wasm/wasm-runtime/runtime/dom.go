@@ -66,7 +66,9 @@ func withBodyHash(url string, cfg *FetchConfig, next func()) {
 
 	var onOK, onErr js.Func
 	release := func() { onOK.Release(); onErr.Release() }
+	drop := OnUnmount(release)
 	onOK = js.FuncOf(func(this js.Value, args []js.Value) any {
+		drop()
 		defer release()
 		if len(args) > 0 {
 			setFetchHeader(cfg, contentSha256Header, hexOfDigest(args[0]))
@@ -75,6 +77,7 @@ func withBodyHash(url string, cfg *FetchConfig, next func()) {
 		return nil
 	})
 	onErr = js.FuncOf(func(this js.Value, args []js.Value) any {
+		drop()
 		defer release()
 		ConsoleLog("gothic: hashing the body of", url, "failed, sending unsigned")
 		runInScope(sc, next)
@@ -82,7 +85,7 @@ func withBodyHash(url string, cfg *FetchConfig, next func()) {
 	})
 	// then(f, c), never .then(f).catch(c): chained, a throw inside f would invoke
 	// the catch handler f has already released. Same rule as wireFetch.
-	subtle.Call("digest", "SHA-256", buf).Call("then", onOK, onErr)
+	js.Global().Call("__gothicScopedThen", moduleRegistry(), subtle.Call("digest", "SHA-256", buf), onOK, onErr)
 }
 
 // setFetchHeader writes into cfg.Headers, allocating the map on first use.
@@ -497,7 +500,7 @@ var errAborted = errors.New("gothic: fetch aborted")
 // the returned deregister func drops the abort hook once the request settles so
 // a repeatedly-fetching instance does not accumulate a js.Func + AbortController
 // per request (called exactly once from wireFetch's settle path).
-func prepareFetch(url string, cfg FetchConfig) (string, js.Value, js.Value, fetchLifetime) {
+func prepareFetch(url string, cfg FetchConfig) (string, js.Value, js.Value, *fetchLifetime) {
 	if cfg.Method == "" {
 		cfg.Method = "GET"
 	}
@@ -540,28 +543,33 @@ func prepareFetch(url string, cfg FetchConfig) (string, js.Value, js.Value, fetc
 	ac := js.Global().Get("AbortController").New()
 	init.Set("signal", ac.Get("signal"))
 
-	// torndown lets wireFetch drop a settlement that lands after teardown: the abort below rejects the promise on a LATER turn, when the scope is already gone.
-	torndown := new(bool)
-	dropAbort := OnUnmount(func() {
-		*torndown = true
+	life := &fetchLifetime{reg: moduleRegistry()}
+	life.dropAbort = OnUnmount(func() {
+		// JS skips both reactions after unmount. Release the pending pair
+		// here even when sibling scopes keep this Go instance alive.
+		life.releasePair()
 		ac.Call("abort")
 	})
 
-	return url, init, ac, fetchLifetime{torndown: torndown, dropAbort: dropAbort}
+	return url, init, ac, life
 }
 
-// fetchLifetime tells wireFetch whether the request outlived its component, and how to drop the abort hook once it settles.
+// fetchLifetime owns one pending pair at a time: headers, then body.
 type fetchLifetime struct {
-	torndown  *bool
+	reg       js.Value
+	pending   func()
 	dropAbort func()
 }
 
-// The nil guards keep a zero-value lifetime from killing the instance: a nil deref is fatal on wasm32, with no recover.
-func (l fetchLifetime) dead() bool { return l.torndown != nil && *l.torndown }
+func (l *fetchLifetime) then(promise js.Value, ok, fail js.Func) {
+	l.pending = func() { ok.Release(); fail.Release() }
+	js.Global().Call("__gothicScopedThen", l.reg, promise, ok, fail)
+}
 
-func (l fetchLifetime) release() {
-	if l.dropAbort != nil {
-		l.dropAbort()
+func (l *fetchLifetime) releasePair() {
+	if l.pending != nil {
+		l.pending()
+		l.pending = nil
 	}
 }
 
@@ -582,27 +590,15 @@ func (l fetchLifetime) release() {
 // BEFORE the result is delivered. This bounds the leak: once a request settles
 // its AbortController + abort js.Func are reclaimed, so a polling/concurrent
 // instance holds at most one per IN-FLIGHT request, not one per request ever.
-func wireFetch(promise js.Value, life fetchLifetime, deliver func(Response, error)) {
-	// settle drops the (now-dead) abort registration, then delivers. deregister
-	// is idempotent; deliver is invoked once per request across all paths.
-	//
-	// A settlement arriving after teardown is dropped: it is that teardown's own abort coming back, and delivering it would run a user callback in a dead scope.
+func wireFetch(promise js.Value, life *fetchLifetime, deliver func(Response, error)) {
 	settle := func(resp Response, err error) {
-		if life.dead() {
-			return
-		}
-		life.release()
+		life.dropAbort()
 		deliver(resp, err)
 	}
 
 	var thenFn, catchFn js.Func
 	thenFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-		thenFn.Release()
-		catchFn.Release()
-		// Nothing downstream would be read, so skip reading the body too.
-		if life.dead() {
-			return nil
-		}
+		life.releasePair()
 		resp := args[0]
 
 		// Capture status and headers synchronously off the Response object
@@ -628,11 +624,7 @@ func wireFetch(promise js.Value, life fetchLifetime, deliver func(Response, erro
 		// not UTF-8-corrupted; Response.Text() decodes to a string on demand.
 		var bufThen, bufCatch js.Func
 		bufThen = js.FuncOf(func(_ js.Value, a []js.Value) interface{} {
-			bufThen.Release()
-			bufCatch.Release()
-			if life.dead() {
-				return nil
-			}
+			life.releasePair()
 			uint8Array := js.Global().Get("Uint8Array").New(a[0])
 			data := make([]byte, uint8Array.Get("length").Int())
 			js.CopyBytesToGo(data, uint8Array)
@@ -640,24 +632,22 @@ func wireFetch(promise js.Value, life fetchLifetime, deliver func(Response, erro
 			return nil
 		})
 		bufCatch = js.FuncOf(func(_ js.Value, a []js.Value) interface{} {
-			bufThen.Release()
-			bufCatch.Release()
+			life.releasePair()
 			settle(Response{}, errors.New(a[0].String()))
 			return nil
 		})
 		// then(f, c), never .then(f).catch(c): chained, the reject handler sits on the promise then RETURNS, so a throw inside bufThen would invoke the bufCatch it just Released.
-		resp.Call("arrayBuffer").Call("then", bufThen, bufCatch)
+		life.then(resp.Call("arrayBuffer"), bufThen, bufCatch)
 		return nil
 	})
 	catchFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-		thenFn.Release()
-		catchFn.Release()
+		life.releasePair()
 		settle(Response{}, errors.New(args[0].String()))
 		return nil
 	})
 
 	// Both handlers on the same promise, as above, so exactly one runs and the mutual Release is safe.
-	promise.Call("then", thenFn, catchFn)
+	life.then(promise, thenFn, catchFn)
 }
 
 // Fetch makes an HTTP request using the browser's fetch API and blocks until

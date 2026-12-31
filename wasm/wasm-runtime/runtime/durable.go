@@ -196,7 +196,7 @@ func registerDurableWithCore(key string, fields []string) {
 		return nil
 	})
 	keep = append(keep, ack)
-	doc.Call("addEventListener", evDurableOnlinePrefix+key, ack)
+	addScopedDocListener(evDurableOnlinePrefix+key, ack)
 
 	// Build the register CustomEvent and its microtask dispatch callback ONCE and
 	// reuse them across every (re)fire. Mirrors RegisterTopicWithCore: the detail
@@ -232,7 +232,7 @@ func registerDurableWithCore(key string, fields []string) {
 		return nil
 	})
 	keep = append(keep, online)
-	doc.Call("addEventListener", evCoreOnline, online)
+	addScopedDocListener(evCoreOnline, online)
 
 	// First attempt (covers core-already-up).
 	fire()
