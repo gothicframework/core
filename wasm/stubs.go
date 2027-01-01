@@ -10,6 +10,7 @@
 package wasm
 
 import (
+	"errors"
 	"math"
 )
 
@@ -264,6 +265,98 @@ func FetchChan(url string, cfg ...FetchConfig) <-chan FetchResult {
 	ch := make(chan FetchResult, 1)
 	ch <- FetchResult{}
 	return ch
+}
+
+// ErrFetchCancelled is the sentinel error carried in FetchResult.Err when a
+// cancellable fetch is cancelled: explicit FetchHandle.Cancel, a cancelled
+// context, component scope teardown, or whole-instance halt. Compare with
+// errors.Is(r.Err, ErrFetchCancelled). It acknowledges local abort/cleanup, not
+// that the remote server stopped processing.
+var ErrFetchCancelled = errors.New("gothic: fetch cancelled")
+
+// ErrFetchTimeout is the sentinel error carried in FetchResult.Err when a
+// context deadline expires before the request completes. Compare with
+// errors.Is(r.Err, ErrFetchTimeout).
+var ErrFetchTimeout = errors.New("gothic: fetch timeout")
+
+// FetchContextSignal is the minimal cancellation surface accepted by
+// FetchContext and FetchChanContext. A standard context.Context (including
+// context.WithCancel / context.WithTimeout values) satisfies it directly.
+// Declaring the narrow interface keeps the context package out of every WASM
+// component binary while remaining source-compatible at call sites.
+type FetchContextSignal interface {
+	Done() <-chan struct{}
+	Err() error
+}
+
+// FetchHandle is the handle returned by FetchCancelable (server-side no-op
+// mirror). Result is a buffered channel that yields exactly one terminal
+// FetchResult; Cancel requests cancellation and is idempotent and nil-safe.
+type FetchHandle struct {
+	Result <-chan FetchResult
+}
+
+// Cancel requests cancellation of the in-flight request (server-side no-op:
+// the stub channel already carries its single terminal result).
+func (h *FetchHandle) Cancel() {}
+
+// FetchCancelable starts a cancellable HTTP request and returns a handle whose
+// Result channel yields exactly one terminal FetchResult (server-side no-op
+// mirror: the channel already carries one zero FetchResult). In the WASM
+// runtime, explicit Cancel, context cancellation/deadline, component scope
+// unmount, and whole-instance halt all settle the request with exactly one
+// result (ErrFetchCancelled / ErrFetchTimeout on cancellation).
+//
+// Example:
+//
+//	h := FetchCancelable("/api/slow", FetchConfig{Method: "GET"})
+//	h.Cancel()
+//	res := <-h.Result
+//	if errors.Is(res.Err, ErrFetchCancelled) { /* local abort acknowledged */ }
+func FetchCancelable(url string, cfg ...FetchConfig) *FetchHandle {
+	ch := make(chan FetchResult, 1)
+	ch <- FetchResult{}
+	return &FetchHandle{Result: ch}
+}
+
+// FetchAsyncContext is the context-aware callback form of Fetch (server-side
+// no-op mirror: does not invoke done). In the WASM runtime done runs once in
+// the calling scope for success, transport failure, explicit cancel, or context
+// cancel/deadline; if the scope tears down or the instance halts first, the
+// request is aborted and cleaned up but done is NOT invoked (use
+// FetchAsyncCancelable or FetchChanContext to observe cancellation on teardown).
+func FetchAsyncContext(ctx FetchContextSignal, url string, cfg FetchConfig, done func(Response, error)) {
+}
+
+// FetchAsyncCancelable starts a cancellable callback-form request and returns
+// its handle (server-side no-op mirror: Result already carries one zero
+// FetchResult; done is not invoked). In the WASM runtime done runs once in the
+// calling scope; h.Cancel()/h.Result behave like FetchCancelable, and Result
+// still yields ErrFetchCancelled on scope teardown even though done is suppressed.
+func FetchAsyncCancelable(url string, cfg FetchConfig, done func(Response, error)) *FetchHandle {
+	ch := make(chan FetchResult, 1)
+	ch <- FetchResult{}
+	return &FetchHandle{Result: ch}
+}
+
+// FetchChanContext is the context-aware channel form: it returns a receive-only
+// channel that yields exactly one terminal FetchResult (server-side no-op
+// mirror: already carrying one zero FetchResult). Cancelling ctx or its
+// deadline expiring aborts the WASM request and settles ErrFetchCancelled or
+// ErrFetchTimeout; scope teardown and instance halt also deliver a terminal
+// cancellation result.
+func FetchChanContext(ctx FetchContextSignal, url string, cfg ...FetchConfig) <-chan FetchResult {
+	ch := make(chan FetchResult, 1)
+	ch <- FetchResult{}
+	return ch
+}
+
+// FetchContext is the blocking, context-aware form of Fetch (server-side no-op
+// mirror: returns the zero Response and no error). In the WASM runtime a
+// cancelled context, expired deadline, scope teardown, or instance halt returns
+// ErrFetchCancelled / ErrFetchTimeout.
+func FetchContext(ctx FetchContextSignal, url string, cfg ...FetchConfig) (Response, error) {
+	return Response{}, nil
 }
 
 // JSValue is a server-side stub for syscall/js.Value.

@@ -51,6 +51,22 @@ so `ClientSideState` calls them unqualified.
   `AbortController`; on component teardown its in-flight requests are aborted.
   No user action is required — a component that unmounts mid-request does not
   leak a pending fetch.
+- **Caller cancellation with a terminal result.** `FetchCancelable` returns a
+  `*FetchHandle` (`Result <-chan FetchResult`, idempotent `Cancel()`);
+  `FetchChanContext`/`FetchContext`/`FetchAsyncContext` accept any
+  `context.Context` via the narrow `FetchContextSignal` interface;
+  `FetchAsyncCancelable` adds the callback shape with a handle. Callback `done`
+  is invoked once in the calling scope for live terminals and suppressed on
+  scope teardown/instance halt (the handle's `Result` still settles). One per-request state machine guarantees
+  exactly one terminal `FetchResult` on success, transport failure, explicit or
+  context cancellation (`ErrFetchCancelled`), deadline expiry
+  (`ErrFetchTimeout`), component scope teardown (delivered directly from the
+  unmount hook, not through scoped promise reactions suppressed after
+  `__unmounted`), and whole-instance halt. A per-request reaction token makes
+  late promise settlements safe after callback pairs are released, and
+  pre-dispatch cancellation (including pending AWS body-hash signing) issues no
+  network request. `FetchContextSignal` keeps the `context`/`time` packages out
+  of component binaries that never use the feature.
 
 **2. Typed JSON by CLI codegen, not reflection.**
 

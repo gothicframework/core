@@ -139,6 +139,18 @@ const JS = `// gothic-core.js — shared idempotent Gothic WASM runtime.
             }catch(e){return {ok:false,e:String(e)};}
         };
     }
+    // __gothicTryCall(target,method,...args): generic JS try/catch bridge used
+    // by the Go/WASM runtime for calls whose synchronous throw would otherwise
+    // trap the instance (recover() is a no-op on wasm32). Same {ok,v}/{ok,e}
+    // outcome shape as __htmxTryCall.
+    if(!window.__gothicTryCall){
+        window.__gothicTryCall=function(target,method){
+            try{
+                var args=Array.prototype.slice.call(arguments,2);
+                return {ok:true,v:target[method].apply(target,args)};
+            }catch(e){return {ok:false,e:String(e)};}
+        };
+    }
     if(!window.__gothicFindScope){
         window.__gothicFindScope=function(){
             var e=window.event;

@@ -40,6 +40,8 @@ func TestUserFacingStubParity(t *testing.T) {
 		"CreateWasmFuncWithReturn", "AddEventListener", "AddEventListenerWithEvent",
 		// HTTP
 		"Fetch", "FetchAsync", "FetchChan",
+		"FetchCancelable", "FetchChanContext", "FetchContext",
+		"FetchAsyncContext", "FetchAsyncCancelable",
 		// typed JSON decode/encode — rewritten to generated
 		// _jsonDecode_T / _jsonEncode_T in WASM
 		"Decode", "Encode",

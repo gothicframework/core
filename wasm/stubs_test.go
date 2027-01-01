@@ -1,6 +1,7 @@
 package wasm_test
 
 import (
+	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -53,6 +54,58 @@ func TestServerStubs_NoOpsDoNotPanic(t *testing.T) {
 	if r := <-wasm.FetchChan("http://x"); r.Err != nil ||
 		r.Response.Status != 0 || r.Response.Body != nil || r.Response.Headers != nil {
 		t.Errorf("FetchChan stub: got %+v", r)
+	}
+
+	// Cancellable fetch stubs: handle yields exactly one zero result, Cancel is
+	// idempotent and nil-safe, and context variants mirror the zero-value contract.
+	h := wasm.FetchCancelable("http://x", wasm.FetchConfig{Method: "GET"})
+	if h == nil {
+		t.Fatal("FetchCancelable stub returned nil")
+	}
+	h.Cancel()
+	h.Cancel()
+	if r := <-h.Result; r.Err != nil ||
+		r.Response.Status != 0 || r.Response.Body != nil || r.Response.Headers != nil {
+		t.Errorf("FetchCancelable stub: got %+v", r)
+	}
+	var nh *wasm.FetchHandle
+	nh.Cancel()
+	if resp, err := wasm.FetchContext(nil, "http://x"); err != nil ||
+		resp.Status != 0 || resp.Body != nil || resp.Headers != nil {
+		t.Errorf("FetchContext stub: got (%+v,%v)", resp, err)
+	}
+	if r := <-wasm.FetchChanContext(nil, "http://x"); r.Err != nil ||
+		r.Response.Status != 0 || r.Response.Body != nil || r.Response.Headers != nil {
+		t.Errorf("FetchChanContext stub: got %+v", r)
+	}
+	// A standard context.Context satisfies FetchContextSignal structurally.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if r := <-wasm.FetchChanContext(ctx, "http://x"); r.Err != nil {
+		t.Errorf("FetchChanContext(context.Context) stub: got %+v", r)
+	}
+	if _, err := wasm.FetchContext(ctx, "http://x"); err != nil {
+		t.Errorf("FetchContext(context.Context) stub: err=%v", err)
+	}
+	wasm.FetchAsyncContext(ctx, "http://x", wasm.FetchConfig{}, func(_ wasm.Response, err error) {
+		t.Errorf("FetchAsyncContext stub should not invoke done (err=%v)", err)
+	})
+	hcb := wasm.FetchAsyncCancelable("http://x", wasm.FetchConfig{}, func(_ wasm.Response, err error) {
+		t.Errorf("FetchAsyncCancelable stub should not invoke done (err=%v)", err)
+	})
+	if hcb == nil {
+		t.Fatal("FetchAsyncCancelable stub returned nil")
+	}
+	if r := <-hcb.Result; r.Err != nil || r.Response.Status != 0 || r.Response.Body != nil {
+		t.Errorf("FetchAsyncCancelable stub: got %+v", r)
+	}
+	hcb.Cancel()
+	if wasm.ErrFetchCancelled == nil || wasm.ErrFetchTimeout == nil ||
+		wasm.ErrFetchCancelled == wasm.ErrFetchTimeout {
+		t.Error("fetch cancellation sentinels must be non-nil and distinct")
+	}
+	if wasm.ErrFetchCancelled.Error() == "" || wasm.ErrFetchTimeout.Error() == "" {
+		t.Error("fetch cancellation sentinels must have messages")
 	}
 
 	// JSValue surface — assert documented zero values.

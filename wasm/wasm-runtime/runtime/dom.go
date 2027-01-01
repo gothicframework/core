@@ -501,6 +501,28 @@ var errAborted = errors.New("gothic: fetch aborted")
 // a repeatedly-fetching instance does not accumulate a js.Func + AbortController
 // per request (called exactly once from wireFetch's settle path).
 func prepareFetch(url string, cfg FetchConfig) (string, js.Value, js.Value, *fetchLifetime) {
+	url, init := buildFetchURLAndInit(url, cfg)
+
+	// Per-scope cancellation (D4): attach an AbortSignal and fire it from the
+	// component's teardown so an in-flight request is cancelled on unmount.
+	ac := js.Global().Get("AbortController").New()
+	init.Set("signal", ac.Get("signal"))
+
+	life := &fetchLifetime{reg: moduleRegistry()}
+	life.dropAbort = OnUnmount(func() {
+		// JS skips both reactions after unmount. Release the pending pair
+		// here even when sibling scopes keep this Go instance alive.
+		life.releasePair()
+		ac.Call("abort")
+	})
+
+	return url, init, ac, life
+}
+
+// buildFetchURLAndInit resolves query parameters and builds the JS fetch init
+// object (method, headers, body) without an AbortSignal. Shared by the existing
+// Fetch variants and the cancellable request path.
+func buildFetchURLAndInit(url string, cfg FetchConfig) (string, js.Value) {
 	if cfg.Method == "" {
 		cfg.Method = "GET"
 	}
@@ -538,20 +560,7 @@ func prepareFetch(url string, cfg FetchConfig) (string, js.Value, js.Value, *fet
 		init.Set("body", uint8Array)
 	}
 
-	// Per-scope cancellation (D4): attach an AbortSignal and fire it from the
-	// component's teardown so an in-flight request is cancelled on unmount.
-	ac := js.Global().Get("AbortController").New()
-	init.Set("signal", ac.Get("signal"))
-
-	life := &fetchLifetime{reg: moduleRegistry()}
-	life.dropAbort = OnUnmount(func() {
-		// JS skips both reactions after unmount. Release the pending pair
-		// here even when sibling scopes keep this Go instance alive.
-		life.releasePair()
-		ac.Call("abort")
-	})
-
-	return url, init, ac, life
+	return url, init
 }
 
 // fetchLifetime owns one pending pair at a time: headers, then body.

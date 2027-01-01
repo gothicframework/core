@@ -131,6 +131,86 @@ CreateWasmFunc("fanOut", func() {
 
 *(Cribbed from the tested reference page `e2e-tests/src/pages/fetchresponse.templ`.)*
 
+### Cancellable Fetch — caller cancellation with a guaranteed terminal result
+
+`Fetch`, `FetchAsync`, and `FetchChan` cover the common flows. When a caller
+needs to **request** cancellation itself (not only rely on unmount) and wait for
+the request to actually settle, use the cancellable forms. Each yields **exactly
+one** terminal `FetchResult` for every path: success, transport error, explicit
+cancel, context cancellation/deadline, component scope unmount (even while
+sibling scopes keep the Go instance alive), and whole-instance halt.
+
+```go
+// Handle form: Cancel is idempotent, nil-safe, and callable from any
+// goroutine/callback.
+h := FetchCancelable("/api/slow", FetchConfig{Method: "GET"})
+h.Cancel()
+res := <-h.Result
+if errors.Is(res.Err, ErrFetchCancelled) {
+    // local abort + cleanup acknowledged; safe to join the worker
+}
+
+// Context form: any context.Context satisfies FetchContextSignal.
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+defer cancel()
+res := <-FetchChanContext(ctx, "/api/slow")
+
+// Blocking context form.
+resp, err := FetchContext(ctx, "/api/slow")
+if errors.Is(err, ErrFetchTimeout) {
+    // deadline expired, fetch aborted
+}
+
+// Callback forms: done runs once in the calling scope.
+FetchAsyncContext(ctx, "/api/slow", FetchConfig{}, func(resp Response, err error) {
+    if errors.Is(err, ErrFetchCancelled) { /* context cancelled */ }
+})
+h2 := FetchAsyncCancelable("/api/slow", FetchConfig{}, func(resp Response, err error) {
+    if errors.Is(err, ErrFetchCancelled) { /* explicit Cancel or timeout */ }
+})
+h2.Cancel()
+```
+
+**Error contract.** `FetchResult.Err` is nil on success, the transport error on
+ordinary failure, and a sentinel on cancellation:
+
+- `ErrFetchCancelled` — `FetchHandle.Cancel()`, cancelled `ctx`, scope teardown,
+  or instance halt.
+- `ErrFetchTimeout` — `ctx` deadline exceeded.
+
+Both are compared with `errors.Is`. These functions accept the exported
+`FetchContextSignal` interface (`Done()`, `Err()`); a standard `context.Context`
+satisfies it directly. The narrow interface keeps the `context` package (and
+its `time` dependency) out of every component binary — it is only compiled in
+when you actually call these functions.
+
+**Semantics.**
+
+- Cancellation calls the request's real `AbortController.abort()` on the signal
+  wired into `fetch`, deregisters the scope unmount hook, closes the
+  per-request reaction token, releases pending `js.Func` pairs, and delivers
+  the terminal result directly from Go. Delivery does not depend on
+  `__gothicScopedThen` promise reactions, which the runtime suppresses after a
+  scope is marked `__unmounted`.
+- Cancellation works during **every** stage: before dispatch (including while
+  AWS body-hash signing is pending — no `fetch` is issued and a late digest is
+  ignored), while waiting for headers, and while reading the body
+  (`arrayBuffer`). Late/reentrant promise settlements after a terminal result
+  are suppressed and never send a second result, release a callback that is
+  still reachable, or invoke user callbacks after teardown.
+- Scope teardown of one scope never cancels a sibling scope; whole-instance
+  halt settles every pending cancellable request with `ErrFetchCancelled`.
+- **Local acknowledgment only:** a cancellation result means the local abort
+  and cleanup finished. It does not prove the remote server stopped processing
+  or that the TCP socket closed.
+- Callback forms (`FetchAsyncContext`, `FetchAsyncCancelable`) invoke `done`
+  once in the calling scope for success, transport failure, explicit cancel, or
+  context cancel/deadline. If the scope tears down (or the whole instance halts)
+  first, `done` is suppressed — no user callback after teardown — while
+  `FetchAsyncCancelable`'s `Result` handle still yields `ErrFetchCancelled`.
+- Existing `Fetch`, `FetchAsync`, and `FetchChan` keep their signatures and
+  behavior unchanged.
+
 ---
 
 ## The own-BFF-JSON pattern (shared struct, no drift)

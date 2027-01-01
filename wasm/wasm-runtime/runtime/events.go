@@ -156,6 +156,14 @@ func init() {
 	halt := js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 		haltOnce.Do(func() {
 			close(haltChan)
+			// Whole-instance halt must settle every pending cancellable
+			// request cleanly. Scope teardown hooks normally run first; this
+			// is the backstop for requests not tied to a torn-down scope. The
+			// hook is installed lazily by the first cancellable request so
+			// components that never use that API do not link it.
+			if fetchHaltHook != nil {
+				fetchHaltHook()
+			}
 		})
 		return nil
 	})
@@ -349,14 +357,50 @@ func addScopedDocListener(eventType string, fn js.Func) {
 	listeners.Call("push", entry)
 }
 
+// unmountSlot keeps an OnUnmount wrapper js.Func alive in Go while its JS
+// function sits in a scope's __onUnmounts array, and releases it exactly once
+// when the hook is deregistered or runs at teardown.
+type unmountSlot struct {
+	fn js.Func
+}
+
+var (
+	unmountKeepMu sync.Mutex
+	unmountKeep   []*unmountSlot
+	unmountFree   []int
+)
+
+func retainUnmountSlot(s *unmountSlot) int {
+	unmountKeepMu.Lock()
+	defer unmountKeepMu.Unlock()
+	if n := len(unmountFree); n > 0 {
+		idx := unmountFree[n-1]
+		unmountFree = unmountFree[:n-1]
+		unmountKeep[idx] = s
+		return idx
+	}
+	idx := len(unmountKeep)
+	unmountKeep = append(unmountKeep, s)
+	return idx
+}
+
+func releaseUnmountSlot(idx int, s *unmountSlot) {
+	unmountKeepMu.Lock()
+	defer unmountKeepMu.Unlock()
+	if idx >= 0 && idx < len(unmountKeep) && unmountKeep[idx] == s {
+		unmountKeep[idx] = nil
+		unmountFree = append(unmountFree, idx)
+	}
+}
+
 // OnUnmount registers a cleanup callback invoked by the bootstrap's per-scope
 // teardown when this component's [data-gothic-scope] element is removed from the
 // DOM. Use it to release things created outside the component's own subtree
 // (persistent document listeners attached directly, timers, topic mounts,
-// in-flight fetch AbortControllers). Callbacks are appended to the per-scope
+// in-flight fetch AbortControllers). Callbacks are stored in the per-scope
 // __gothic_registry[<scope>].__onUnmounts array — multiple registrations in the
-// same scope all coexist and all run on teardown, in registration order (each in
-// its own try/catch, so one failure can't skip the rest).
+// same scope all coexist and each runs once on teardown (each in its own
+// try/catch, so one failure can't skip the rest).
 //
 // It returns a deregister func for callbacks that become dead weight before
 // teardown (e.g. a fetch abort once the request settles). Calling it NULLs this
@@ -364,35 +408,58 @@ func addScopedDocListener(eventType string, fn js.Func) {
 // the wrapping js.Func, freeing its _values slot so a repeatedly-fetching
 // instance does not accumulate one live js.Func + AbortController per request.
 // It is idempotent and safe to ignore — a caller that never deregisters keeps
-// the old behavior (callback runs once on teardown). Entries are only ever
-// nulled, never spliced, so captured indices stay valid.
+// the old behavior (callback runs once on teardown). Freed slots are reused by
+// later registrations, so a long-lived polling scope does not accumulate one
+// array entry per request; a hook also releases itself after it runs at teardown.
 func OnUnmount(fn func()) func() {
+	slot := &unmountSlot{}
+	var deregister func()
+	released := false
 	f := js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		defer deregister()
 		fn()
 		return nil
 	})
-	keep = append(keep, f)
+	slot.fn = f
+	retainUnmountSlot(slot)
 	reg := moduleRegistry()
 	unmounts := reg.Get("__onUnmounts")
 	if unmounts.IsUndefined() || unmounts.IsNull() {
 		unmounts = js.Global().Get("Array").New()
 		reg.Set("__onUnmounts", unmounts)
 	}
-	idx := unmounts.Length()
-	unmounts.Call("push", f)
 
-	deregistered := false
-	return func() {
-		if deregistered {
+	// Reuse a freed (null) slot when present so repeated fetch/settle cycles
+	// in one long-lived scope keep the array length bounded.
+	idx := -1
+	n := unmounts.Length()
+	for i := 0; i < n; i++ {
+		v := unmounts.Index(i)
+		if v.IsNull() || v.IsUndefined() {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		idx = n
+		unmounts.Call("push", f)
+	} else {
+		unmounts.SetIndex(idx, f)
+	}
+
+	deregister = func() {
+		if released {
 			return
 		}
-		deregistered = true
+		released = true
 		// A deregistration can land after teardown, when this array is already gone; the slot no longer matters since nothing will read it again.
 		if unmounts.Truthy() {
 			unmounts.SetIndex(idx, js.Null())
 		}
+		releaseUnmountSlot(idx, slot)
 		f.Release()
 	}
+	return deregister
 }
 
 // CreateWasmFunc registers a no-arg user callback under name. The Go closure
